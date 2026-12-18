@@ -1,0 +1,383 @@
+From d3aa65f083f4e90d384b8d630dc2382c90fbb545 Mon Sep 17 00:00:00 2001
+From: Nikita Pushkarev <nikita79194106849@gmail.com>
+Date: Fri, 18 Dec 2026 15:30:31 +0300
+Subject: [PATCH 2/2] leds: ocp81375: add Orient Chip OCP81375 I2C torch LED
+ driver
+
+Add a regmap-i2c LED driver for the Orient Chip OCP81375 dual-channel
+LED controller (LM3644-compatible register interface, device ID 0x3a).
+
+The driver supports independent LED1/LED2 torch channels configured via
+Device Tree child nodes, derives per-channel max_brightness from
+led-max-microamp, and manages the optional HWEN enable GPIO so the
+controller powers down cleanly when all channels are off as well as on
+driver removal or system shutdown.
+
+Tested on Unihertz Titan 2 (MediaTek MT6878) hardware.
+
+Signed-off-by: Nikita Pushkarev <nikita79194106849@gmail.com>
+---
+ MAINTAINERS                  |   1 +
+ drivers/leds/Kconfig         |  12 ++
+ drivers/leds/Makefile        |   1 +
+ drivers/leds/leds-ocp81375.c | 301 +++++++++++++++++++++++++++++++++++
+ 4 files changed, 315 insertions(+)
+ create mode 100644 drivers/leds/leds-ocp81375.c
+
+diff --git a/MAINTAINERS b/MAINTAINERS
+index 077103b..3f1d6dd 100644
+--- a/MAINTAINERS
++++ b/MAINTAINERS
+@@ -19688,6 +19688,7 @@ M:	Nikita Pushkarev <nikita79194106849@gmail.com>
+ L:	linux-leds@vger.kernel.org
+ S:	Maintained
+ F:	Documentation/devicetree/bindings/leds/ocs,ocp81375.yaml
++F:	drivers/leds/leds-ocp81375.c
+ 
+ OCXL (Open Coherent Accelerator Processor Interface OpenCAPI) DRIVER
+ M:	Mahesh J Salgaonkar <mahesh@linux.ibm.com>
+diff --git a/drivers/leds/Kconfig b/drivers/leds/Kconfig
+index f4a0a3c..0081694 100644
+--- a/drivers/leds/Kconfig
++++ b/drivers/leds/Kconfig
+@@ -816,6 +816,18 @@ config LEDS_LM355x
+ 	  This option enables support for LEDs connected to LM3554
+ 	  and LM3556. It includes Torch, Flash and Indicator functions.
+ 
++config LEDS_OCP81375
++	tristate "LED support for Orient Chip OCP81375"
++	depends on LEDS_CLASS && I2C
++	depends on GPIOLIB || COMPILE_TEST
++	select REGMAP_I2C
++	help
++	  This option enables torch-mode LED support for the Orient Chip
++	  OCP81375 dual-channel I2C LED controller.
++
++	  To compile this driver as a module, choose M here: the module
++	  will be called leds-ocp81375.
++
+ config LEDS_OT200
+ 	tristate "LED support for the Bachmann OT200"
+ 	depends on LEDS_CLASS && HAS_IOPORT && (X86_32 || COMPILE_TEST)
+diff --git a/drivers/leds/Makefile b/drivers/leds/Makefile
+index 7db3768..340d6eb 100644
+--- a/drivers/leds/Makefile
++++ b/drivers/leds/Makefile
+@@ -75,6 +75,7 @@ obj-$(CONFIG_LEDS_NET48XX)		+= leds-net48xx.o
+ obj-$(CONFIG_LEDS_NETXBIG)		+= leds-netxbig.o
+ obj-$(CONFIG_LEDS_NIC78BX)		+= leds-nic78bx.o
+ obj-$(CONFIG_LEDS_NS2)			+= leds-ns2.o
++obj-$(CONFIG_LEDS_OCP81375)		+= leds-ocp81375.o
+ obj-$(CONFIG_LEDS_OT200)		+= leds-ot200.o
+ obj-$(CONFIG_LEDS_PCA9532)		+= leds-pca9532.o
+ obj-$(CONFIG_LEDS_PCA955X)		+= leds-pca955x.o
+diff --git a/drivers/leds/leds-ocp81375.c b/drivers/leds/leds-ocp81375.c
+new file mode 100644
+index 0000000..89aa75f
+--- /dev/null
++++ b/drivers/leds/leds-ocp81375.c
+@@ -0,0 +1,301 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Orient Chip OCP81375 dual-channel I2C torch LED driver.
++ */
++
++#include <linux/bitfield.h>
++#include <linux/bits.h>
++#include <linux/delay.h>
++#include <linux/device.h>
++#include <linux/gpio/consumer.h>
++#include <linux/i2c.h>
++#include <linux/leds.h>
++#include <linux/mod_devicetable.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/property.h>
++#include <linux/regmap.h>
++
++#define OCP81375_MAX_LEDS		2
++
++#define OCP81375_REG_ENABLE		0x01
++#define OCP81375_REG_TORCH1		0x05
++#define OCP81375_REG_TORCH2		0x06
++#define OCP81375_REG_DEVID		0x0c
++
++#define OCP81375_ENABLE_LEDS_MASK	GENMASK(1, 0)
++#define OCP81375_ENABLE_MODE_MASK	GENMASK(3, 2)
++#define OCP81375_MODE_STANDBY		0x0
++#define OCP81375_MODE_TORCH		0x2
++
++#define OCP81375_TORCH_BRIGHTNESS_MASK	GENMASK(6, 0)
++
++#define OCP81375_DEVID			0x3a
++
++/* LM3644-compatible torch current step: I_torch(uA) = 977 + code * 1400. */
++#define OCP81375_TORCH_MIN_UA		977U
++#define OCP81375_TORCH_STEP_UA		1400U
++#define OCP81375_TORCH_MAX_CODE		0x7fU
++#define OCP81375_TORCH_DEFAULT_MAX	0x40U	/* ~90 mA */
++#define OCP81375_HWEN_SETTLE_MS		20
++
++struct ocp81375;
++
++struct ocp81375_led {
++	struct led_classdev cdev;
++	struct ocp81375 *chip;
++	u8 channel;
++};
++
++struct ocp81375 {
++	struct device *dev;
++	struct regmap *regmap;
++	struct gpio_desc *enable_gpio;
++	struct mutex lock;	/* serializes HWEN state and I2C register updates */
++	u8 active_mask;
++	bool powered;
++	struct ocp81375_led leds[OCP81375_MAX_LEDS];
++};
++
++static const struct regmap_config ocp81375_regmap_config = {
++	.reg_bits = 8,
++	.val_bits = 8,
++	.max_register = OCP81375_REG_DEVID,
++	.cache_type = REGCACHE_NONE,
++};
++
++static unsigned int ocp81375_ua_to_max_brightness(u32 max_ua)
++{
++	unsigned int code;
++
++	if (max_ua <= OCP81375_TORCH_MIN_UA)
++		return 1;
++	code = (max_ua - OCP81375_TORCH_MIN_UA) / OCP81375_TORCH_STEP_UA;
++	if (code > OCP81375_TORCH_MAX_CODE)
++		code = OCP81375_TORCH_MAX_CODE;
++	return code + 1;
++}
++
++static unsigned int ocp81375_torch_reg(u8 channel)
++{
++	return channel == 0 ? OCP81375_REG_TORCH1 : OCP81375_REG_TORCH2;
++}
++
++static void ocp81375_power_on_locked(struct ocp81375 *chip)
++{
++	if (chip->powered)
++		return;
++	if (chip->enable_gpio) {
++		gpiod_set_value_cansleep(chip->enable_gpio, 1);
++		msleep(OCP81375_HWEN_SETTLE_MS);
++	}
++	chip->powered = true;
++}
++
++static void ocp81375_power_off_locked(struct ocp81375 *chip)
++{
++	if (!chip->powered)
++		return;
++	regmap_update_bits(chip->regmap, OCP81375_REG_ENABLE,
++			   OCP81375_ENABLE_MODE_MASK | OCP81375_ENABLE_LEDS_MASK,
++			   FIELD_PREP(OCP81375_ENABLE_MODE_MASK, OCP81375_MODE_STANDBY));
++	if (chip->enable_gpio)
++		gpiod_set_value_cansleep(chip->enable_gpio, 0);
++	chip->active_mask = 0;
++	chip->powered = false;
++}
++
++static int ocp81375_brightness_set_blocking(struct led_classdev *cdev,
++					    enum led_brightness brightness)
++{
++	struct ocp81375_led *led = container_of(cdev, struct ocp81375_led, cdev);
++	struct ocp81375 *chip = led->chip;
++	u8 new_mask;
++	u8 val;
++	int ret = 0;
++
++	mutex_lock(&chip->lock);
++
++	if (brightness == LED_OFF) {
++		new_mask = chip->active_mask & ~BIT(led->channel);
++		if (!new_mask) {
++			ocp81375_power_off_locked(chip);
++			goto out_unlock;
++		}
++		ret = regmap_update_bits(chip->regmap, OCP81375_REG_ENABLE,
++					 OCP81375_ENABLE_LEDS_MASK, new_mask);
++		if (!ret)
++			chip->active_mask = new_mask;
++		goto out_unlock;
++	}
++
++	ocp81375_power_on_locked(chip);
++
++	val = min_t(unsigned int, brightness - 1, OCP81375_TORCH_MAX_CODE);
++	ret = regmap_write(chip->regmap, ocp81375_torch_reg(led->channel),
++			   FIELD_PREP(OCP81375_TORCH_BRIGHTNESS_MASK, val));
++	if (ret) {
++		if (!chip->active_mask)
++			ocp81375_power_off_locked(chip);
++		goto out_unlock;
++	}
++
++	new_mask = chip->active_mask | BIT(led->channel);
++	ret = regmap_update_bits(chip->regmap, OCP81375_REG_ENABLE,
++				 OCP81375_ENABLE_MODE_MASK | OCP81375_ENABLE_LEDS_MASK,
++				 FIELD_PREP(OCP81375_ENABLE_MODE_MASK, OCP81375_MODE_TORCH) |
++				 FIELD_PREP(OCP81375_ENABLE_LEDS_MASK, new_mask));
++	if (ret) {
++		if (!chip->active_mask)
++			ocp81375_power_off_locked(chip);
++		goto out_unlock;
++	}
++
++	chip->active_mask = new_mask;
++
++out_unlock:
++	mutex_unlock(&chip->lock);
++	return ret;
++}
++
++static int ocp81375_identify(struct ocp81375 *chip)
++{
++	unsigned int devid = 0;
++	int ret;
++
++	mutex_lock(&chip->lock);
++	ocp81375_power_on_locked(chip);
++	ret = regmap_read(chip->regmap, OCP81375_REG_DEVID, &devid);
++	ocp81375_power_off_locked(chip);
++	mutex_unlock(&chip->lock);
++
++	if (ret)
++		return dev_err_probe(chip->dev, ret, "failed to read device ID\n");
++	if (devid != OCP81375_DEVID)
++		return dev_err_probe(chip->dev, -ENODEV,
++				     "unexpected device ID %#x (expected %#x)\n",
++				     devid, OCP81375_DEVID);
++	return 0;
++}
++
++static int ocp81375_register_leds(struct ocp81375 *chip)
++{
++	struct device *dev = chip->dev;
++	unsigned long seen = 0;
++	int count = 0;
++	int ret;
++
++	device_for_each_child_node_scoped(dev, child) {
++		struct led_init_data init_data = { .fwnode = child };
++		struct ocp81375_led *led;
++		u32 reg, max_ua;
++
++		ret = fwnode_property_read_u32(child, "reg", &reg);
++		if (ret || reg >= OCP81375_MAX_LEDS)
++			return dev_err_probe(dev, -EINVAL, "invalid LED channel reg\n");
++		if (test_and_set_bit(reg, &seen))
++			return dev_err_probe(dev, -EINVAL, "duplicate LED channel %u\n", reg);
++
++		led = &chip->leds[reg];
++		led->chip = chip;
++		led->channel = reg;
++
++		if (!fwnode_property_read_u32(child, "led-max-microamp", &max_ua))
++			led->cdev.max_brightness = ocp81375_ua_to_max_brightness(max_ua);
++		else
++			led->cdev.max_brightness = OCP81375_TORCH_DEFAULT_MAX;
++
++		led->cdev.brightness = LED_OFF;
++		led->cdev.brightness_set_blocking = ocp81375_brightness_set_blocking;
++
++		ret = devm_led_classdev_register_ext(dev, &led->cdev, &init_data);
++		if (ret)
++			return dev_err_probe(dev, ret, "failed to register LED %u\n", reg);
++		count++;
++	}
++
++	if (!count)
++		return dev_err_probe(dev, -EINVAL, "no LED child nodes defined\n");
++
++	return 0;
++}
++
++static int ocp81375_probe(struct i2c_client *client)
++{
++	struct device *dev = &client->dev;
++	struct ocp81375 *chip;
++	int ret;
++
++	chip = devm_kzalloc(dev, sizeof(*chip), GFP_KERNEL);
++	if (!chip)
++		return -ENOMEM;
++
++	chip->dev = dev;
++	i2c_set_clientdata(client, chip);
++
++	ret = devm_mutex_init(dev, &chip->lock);
++	if (ret)
++		return ret;
++
++	chip->enable_gpio = devm_gpiod_get_optional(dev, "enable", GPIOD_OUT_LOW);
++	if (IS_ERR(chip->enable_gpio))
++		return dev_err_probe(dev, PTR_ERR(chip->enable_gpio),
++				     "failed to get enable GPIO\n");
++
++	chip->regmap = devm_regmap_init_i2c(client, &ocp81375_regmap_config);
++	if (IS_ERR(chip->regmap))
++		return dev_err_probe(dev, PTR_ERR(chip->regmap),
++				     "failed to initialize regmap\n");
++
++	ret = ocp81375_identify(chip);
++	if (ret)
++		return ret;
++
++	return ocp81375_register_leds(chip);
++}
++
++static void ocp81375_remove(struct i2c_client *client)
++{
++	struct ocp81375 *chip = i2c_get_clientdata(client);
++
++	mutex_lock(&chip->lock);
++	ocp81375_power_off_locked(chip);
++	mutex_unlock(&chip->lock);
++}
++
++static void ocp81375_shutdown(struct i2c_client *client)
++{
++	struct ocp81375 *chip = i2c_get_clientdata(client);
++
++	mutex_lock(&chip->lock);
++	ocp81375_power_off_locked(chip);
++	mutex_unlock(&chip->lock);
++}
++
++static const struct i2c_device_id ocp81375_id[] = {
++	{ "ocp81375" },
++	{ }
++};
++MODULE_DEVICE_TABLE(i2c, ocp81375_id);
++
++static const struct of_device_id ocp81375_of_match[] = {
++	{ .compatible = "ocs,ocp81375" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, ocp81375_of_match);
++
++static struct i2c_driver ocp81375_driver = {
++	.driver = {
++		.name = "leds-ocp81375",
++		.of_match_table = ocp81375_of_match,
++	},
++	.probe = ocp81375_probe,
++	.remove = ocp81375_remove,
++	.shutdown = ocp81375_shutdown,
++	.id_table = ocp81375_id,
++};
++module_i2c_driver(ocp81375_driver);
++
++MODULE_AUTHOR("Nikita Pushkarev <nikita79194106849@gmail.com>");
++MODULE_DESCRIPTION("Orient Chip OCP81375 dual-channel I2C torch LED driver");
++MODULE_LICENSE("GPL");
+-- 
+2.53.0
+

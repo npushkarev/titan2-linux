@@ -1,0 +1,9 @@
+[Unit]
+DefaultDependencies=no
+Conflicts=shutdown.target
+Before=shutdown.target
+Description=Save the time for the next Titan 2 boot
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/libexec/titan2-native/save-clock

@@ -1,0 +1,10 @@
+---
+- name: Install the Power app on native Titan 2
+  hosts: native_ram
+  gather_facts: false
+  become: false
+  any_errors_fatal: true
+  vars:
+    native_repo_root: "{{ playbook_dir }}/../.."
+  roles:
+    - titan2_native_power

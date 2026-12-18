@@ -1,0 +1,10 @@
+# Lomiri counts a keyboard only with ID_INPUT_KEYBOARD, and udev sets that only with digit keys.
+SUBSYSTEM=="input", ATTRS{name}=="TitanKey", ENV{ID_INPUT}="1", ENV{ID_INPUT_KEYBOARD}="1"
+SUBSYSTEM=="input", ATTRS{name}=="touchPad", ENV{ID_INPUT}="1", ENV{ID_INPUT_KEYBOARD}="1"
+# The power key belongs to screen-powerd: libinput must not pass it to Lomiri, and logind, which
+# watches KEY_POWER on anything tagged power-switch by 70-power-switch.rules, must not power off.
+SUBSYSTEM=="input", ATTRS{name}=="titan2-power-key*|titan2-keys-test", ENV{LIBINPUT_IGNORE_DEVICE}="1", TAG-="power-switch"
+# The volume keys. udev's input_id sets ID_INPUT_KEY by itself, and libinput takes that as a keyboard.
+# ID_INPUT_KEYBOARD stays off: Lomiri would count this device as a physical keyboard and hide the
+# on-screen one if TitanKey ever failed to load.
+SUBSYSTEM=="input", KERNEL=="event*", ATTRS{name}=="gpio-keys", OWNER="t2-lomiri"

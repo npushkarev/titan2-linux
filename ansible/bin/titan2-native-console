@@ -1,0 +1,49 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
+"""Open a root shell on the running native boot, with apt available while it is open.
+
+Refreshes the inventory for the current boot, sets the phone clock from the Mac and
+hands over to native-console/console.py. Use --extra for a second shell without a
+second APT relay.
+"""
+import argparse
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+
+sys.dont_write_bytecode = True
+ROOT = Path(__file__).resolve().parents[2]
+# PATH first (Linux: ~/.local/bin); the pinned Homebrew keg is the macOS fallback.
+BIN = (os.path.dirname(shutil.which('ansible-playbook') or '') or '/opt/homebrew/Cellar/ansible/14.0.0/libexec/bin') + '/'
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--extra', action='store_true', help='A second shell without an APT relay')
+    args = parser.parse_args()
+    made = subprocess.run([sys.executable, '-I', '-B', str(ROOT / 'ansible/bin/titan2-native-inventory')],
+                          capture_output=True, text=True)
+    if made.returncode != 0:
+        print(made.stderr.strip() or 'Could not prepare the phone inventory.', file=sys.stderr)
+        return made.returncode
+    profile = json.loads(made.stdout)
+    print('Titan 2: %s, interface %s.' % (profile['release'], profile['interface']), flush=True)
+    env = dict(os.environ, ANSIBLE_CONFIG=str(ROOT / 'ansible/ansible.cfg'))
+    clock = subprocess.run([BIN + 'ansible-playbook', '-i', profile['inventory'],
+                            str(ROOT / 'ansible/playbooks/native-clock.yml'), '--forks=1'],
+                           env=env, capture_output=True, text=True)
+    if clock.returncode != 0:
+        print('Could not set the phone clock; apt will refuse certificates.', file=sys.stderr)
+    command = [sys.executable, '-I', '-B', str(ROOT / 'platform-driver/native-console/console.py'),
+               '--inventory', profile['inventory'], '--inventory-sha256', profile['sha256'],
+               '--known-hosts-sha256', profile['known_hosts_sha256'], '--ansible', BIN + 'ansible',
+               '--remote-port', '18082']
+    command += ['--console-only', '--connect'] if args.extra else ['--connect']
+    os.execve(sys.executable, command, env)
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

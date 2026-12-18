@@ -1,0 +1,24 @@
+From e1445f877fc77491b95ade95f449a8252db39ded Mon Sep 17 00:00:00 2001
+From: Nikita Pushkarev <nikita79194106849@gmail.com>
+Date: Fri, 18 Dec 2026 09:56:41 +0300
+Subject: [PATCH 0/2] Input: hynitron_cstxxx - add Hynitron CST9217 support
+
+This series extends the existing hynitron_cstxxx touchscreen driver to
+support the Hynitron CST9217 2-finger I2C touchscreen controller (used
+for example on the Unihertz Titan 2 rear OLED panel):
+
+1. Add hynitron,cst9217 to trivial-touch.yaml.
+2. Parameterize report_len, make bootloader_enter optional, read
+   firmware resolution fallback from 0xd1f8, and register cst9217_data.
+
+Nikita Pushkarev (2):
+  dt-bindings: input: touchscreen: add Hynitron CST9217
+  Input: hynitron_cstxxx - add support for CST9217 touchscreen
+
+ .../input/touchscreen/trivial-touch.yaml      |  1 +
+ drivers/input/touchscreen/hynitron_cstxxx.c   | 59 +++++++++++++++----
+ 2 files changed, 48 insertions(+), 12 deletions(-)
+
+-- 
+2.53.0
+

@@ -1,0 +1,12 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-2.0-only
+# Loads Bluetooth RFCOMM (HFP/HSP/SPP/TTY) and BNEP (PAN) modules on top of bluetooth.ko.
+set -eu
+R=$(uname -r)
+DIR="/var/lib/titan2-native-dev/$R/work/titan2-bt-profiles"
+[ -d /sys/module/bluetooth ] || { echo "bluetooth module not loaded yet" >&2; exit 1; }
+for m in rfcomm bnep; do
+	if [ ! -d "/sys/module/$m" ]; then
+		insmod "$DIR/$m.ko"
+	fi
+done

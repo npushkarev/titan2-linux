@@ -1,0 +1,11 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Terminal=false
+Name=NFC-сканер
+Name[en]=NFC Reader
+Comment=Чтение NFC-меток через ST21NFC
+Exec=/usr/local/bin/titan2-nfc-app
+Icon=/usr/share/icons/suru/apps/512/system-settings.png
+X-Lomiri-Touch=true
+X-Lomiri-Single-Instance=true

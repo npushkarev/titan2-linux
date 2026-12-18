@@ -1,0 +1,11 @@
+[Unit]
+Description=Shows the modem to Lomiri over oFono's bus interface
+BindsTo=titan2-modem.service
+After=titan2-modem.service dbus.service
+
+[Service]
+Type=dbus
+BusName=org.ofono
+ExecStart=/usr/local/libexec/titan2-native/titan2-modem-ofono
+Restart=on-failure
+RestartSec=5

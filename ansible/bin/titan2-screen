@@ -1,0 +1,64 @@
+#!/usr/bin/env python3
+"""See and touch the Titan 2's screen from the host.
+
+  titan2-screen shot [PATH]          save what the display shows, by default in ~/.cache/titan2-native/screen
+  titan2-screen tap X Y [MS]         touch one screen pixel
+  titan2-screen swipe X1 Y1 X2 Y2 [MS]
+  titan2-screen key NAME             POWER, VOLUMEUP, ENTER, a letter and so on
+
+Install the phone's part once with ansible/playbooks/native-screen-tool.yml. The picture can hold messages and numbers,
+so it stays outside Git."""
+import os
+from pathlib import Path
+import shlex
+import shutil
+import subprocess
+import sys
+
+# PATH first (Linux: ~/.local/bin); the pinned Homebrew keg is the macOS fallback.
+ANSIBLE_DIR = os.path.dirname(shutil.which('ansible') or '') or '/opt/homebrew/Cellar/ansible/14.0.0/libexec/bin'
+INVENTORY = Path.home() / '.config/titan2-native/inventory.json'
+PICTURES = Path.home() / '.cache/titan2-native/screen'
+PROGRAM = '/usr/local/libexec/titan2-native/titan2-screen'
+REMOTE_PICTURE = '/run/titan2-screen.png'
+REPO = Path(__file__).resolve().parents[2]
+
+
+def ansible(module, arguments, seconds=60):
+    environment = dict(os.environ, ANSIBLE_CONFIG=str(REPO / 'ansible/ansible.cfg'))
+    done = subprocess.run([ANSIBLE_DIR + '/ansible', '-i', str(INVENTORY), 'native_ram', '-T', str(seconds), '-m', module, '-a', arguments],
+                          env=environment, capture_output=True, text=True)
+    if done.returncode:
+        raise SystemExit('the phone did not do it:\n' + done.stdout[-400:] + done.stderr[-400:])
+    return done.stdout
+
+
+def remote(words):
+    return PROGRAM + ' ' + ' '.join(shlex.quote(w) for w in words)
+
+
+def shot(path):
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    ansible('ansible.builtin.raw', remote(['shot', REMOTE_PICTURE]))
+    ansible('ansible.builtin.fetch', 'src=%s dest=%s flat=true' % (REMOTE_PICTURE, path))
+    ansible('ansible.builtin.raw', 'rm -f ' + REMOTE_PICTURE)
+    os.chmod(path, 0o600)
+    print(path)
+
+
+def main(arguments):
+    if not arguments:
+        raise SystemExit(__doc__)
+    command = arguments[0]
+    if command == 'shot' and len(arguments) <= 2:
+        shot(Path(arguments[1]) if len(arguments) == 2 else PICTURES / 'latest.png')
+    elif command == 'key' and len(arguments) == 2 and arguments[1].isalnum():
+        ansible('ansible.builtin.raw', remote(arguments))
+    elif command in ('tap', 'swipe') and all(a.isdigit() for a in arguments[1:]):
+        ansible('ansible.builtin.raw', remote(arguments))
+    else:
+        raise SystemExit(__doc__)
+
+
+if __name__ == '__main__':
+    main(sys.argv[1:])

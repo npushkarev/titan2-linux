@@ -1,0 +1,13 @@
+---
+# Installs what Docker needs on R89 that the kernel and the package lack. Nothing here flashes. Run it,
+# then install the docker.io package through native-apt.yml, then run it again to listen on the socket.
+- name: Set up Docker on the Titan 2
+  hosts: native_ram
+  gather_facts: false
+  become: false
+  any_errors_fatal: true
+  vars:
+    ansible_ssh_retries: 0
+    ansible_ssh_use_tty: false
+  roles:
+    - titan2_native_docker

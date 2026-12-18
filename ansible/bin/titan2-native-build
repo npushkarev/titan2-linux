@@ -1,0 +1,65 @@
+#!/bin/bash
+# Build one out-of-tree kernel module on the build host, in the project's arm64 builder image, against the
+# SDK of the phone's kernel. Output was checked byte-identical for titan2-touch-rail; a build takes
+# about a second instead of several.
+#
+#   titan2-native-build RELEASE NAME OUTPUT_DIR SOURCE...
+#
+# A source is a file, or a directory whose contents are copied. OUTPUT_DIR receives the *.ko files.
+# The SDK lives in a Docker volume because its headers need a case-sensitive file system. The first
+# build for a release creates that volume from the archive in TITAN2_NATIVE_SDK_ARCHIVE.
+set -euo pipefail
+
+if [ "$#" -lt 4 ]; then
+	echo "usage: titan2-native-build RELEASE NAME OUTPUT_DIR SOURCE..." >&2
+	exit 2
+fi
+release=$1
+name=$2
+output=$3
+shift 3
+
+image=${TITAN2_NATIVE_BUILDER_IMAGE:-telefon-native-arm64-kernel-builder:20261107-r4}
+volume=titan2-sdk-$release
+kernel_root=/var/lib/titan2-native-dev/$release
+sdk=$kernel_root/sdk
+
+docker image inspect "$image" >/dev/null 2>&1 || { echo "no builder image $image" >&2; exit 1; }
+
+if ! docker volume inspect "$volume" >/dev/null 2>&1; then
+	if [ ! -f "${TITAN2_NATIVE_SDK_ARCHIVE:-}" ]; then
+		echo "no SDK volume $volume: set TITAN2_NATIVE_SDK_ARCHIVE to the kernel's sdk.tar.gz" >&2
+		exit 1
+	fi
+	docker volume create "$volume" >/dev/null
+	if ! docker run --rm --network=none -v "$volume:/sdk" \
+		-v "$TITAN2_NATIVE_SDK_ARCHIVE:/sdk.tar.gz:ro" "$image" \
+		tar -xzf /sdk.tar.gz -C /sdk --no-same-owner; then
+		docker volume rm "$volume" >/dev/null
+		exit 1
+	fi
+fi
+
+sources=$(mktemp -d)
+trap 'rm -rf "$sources"' EXIT
+for source in "$@"; do
+	if [ -d "$source" ]; then
+		cp -R "$source/." "$sources/"
+	else
+		cp "$source" "$sources/"
+	fi
+done
+mkdir -p "$output"
+# docker -v takes a bare name for a volume.
+output=$(cd "$output" && pwd)
+
+docker run --rm --network=none --user "$(id -u):$(id -g)" -e HOME=/tmp -v "$volume:$sdk" -v "$sources:/src:ro" -v "$output:/out" "$image" \
+	bash -c '
+		set -e
+		work=$(mktemp -d /tmp/titan2-native-build.XXXXXX)
+		trap '\''rm -rf "$work"'\'' EXIT
+		cp -R /src/. "$work/"
+		make -s -C "$1" "O=$1" ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- LOCALVERSION= \
+			-j"$(nproc)" "M=$work" KCFLAGS=-Werror modules
+		cp "$work"/*.ko /out/
+	' build "$sdk"

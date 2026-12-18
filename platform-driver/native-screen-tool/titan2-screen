@@ -1,0 +1,331 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""See and touch the Titan 2's screen from a root shell, for debugging with no one at the phone.
+
+shot reads the frame the display is showing through DRM, read-only: it never becomes DRM master and Lomiri does not
+notice. The others press what a person would press, by writing input events into the phone's own input devices.
+A picture can hold messages and numbers, so it belongs in a private place, never in Git."""
+import ctypes
+import fcntl
+import glob
+import mmap
+import os
+import struct
+import sys
+import time
+import zlib
+
+SERIAL_FILE = '/sys/firmware/devicetree/base/unihertz,reviewed-device-serial'
+SERIAL = os.environ.get('TITAN2_DEVICE_SERIAL', '')
+TOUCH_DEVICE = 'Synaptics 57695-006'
+KEYBOARD_DEVICE = 'TitanKey'
+EV_SYN, EV_KEY, EV_ABS = 0, 1, 3
+SYN_REPORT = 0
+BTN_TOUCH = 0x14a
+ABS_X, ABS_Y = 0x00, 0x01
+ABS_MT_SLOT, ABS_MT_TOUCH_MAJOR, ABS_MT_POSITION_X, ABS_MT_POSITION_Y, ABS_MT_TRACKING_ID = 0x2f, 0x30, 0x35, 0x36, 0x39
+ABS_MT_PRESSURE = 0x3a
+TRACKING_ID = 4242
+KEY_POWER, KEY_VOLUMEDOWN, KEY_VOLUMEUP = 116, 114, 115
+KEY_SYSRQ = 99
+# Keys by the name a person would say, with the device that has them. The letters follow the first keyboard rows.
+LETTERS = {c: code for row, start in (('qwertyuiop', 16), ('asdfghjkl', 30), ('zxcvbnm', 44)) for code, c in enumerate(row, start)}
+KEYS = {'POWER': ('titan2-power-key', KEY_POWER), 'VOLUMEUP': ('gpio-keys', KEY_VOLUMEUP), 'VOLUMEDOWN': ('gpio-keys', KEY_VOLUMEDOWN),
+        'ENTER': (KEYBOARD_DEVICE, 28), 'BACKSPACE': (KEYBOARD_DEVICE, 14), 'SPACE': (KEYBOARD_DEVICE, 57), 'ESC': (KEYBOARD_DEVICE, 1)}
+KEYS.update({c.upper(): (KEYBOARD_DEVICE, code) for c, code in LETTERS.items()})
+KEYS.update({name: (KEYBOARD_DEVICE, code) for name, code in {
+    'DOT': 52, 'CTRL': 29, 'ALT': 56, 'SHIFT': 42, 'RALT': 100, 'META': 125,
+    'UP': 103, 'DOWN': 108, 'LEFT': 105, 'RIGHT': 106,
+}.items()})
+DMA_BUF_SYNC = (1 << 30) | (8 << 16) | (ord('b') << 8) | 0
+SYNC_READ, SYNC_END = 1, 4
+FALLBACK_SIZE = 1440
+
+
+def iowr(nr, size):
+    return (3 << 30) | (size << 16) | (ord('d') << 8) | nr
+
+
+GETRESOURCES, GETCRTC, GETFB2, PRIME_TO_FD = iowr(0xa0, 64), iowr(0xa1, 104), iowr(0xce, 104), iowr(0x2d, 12)
+
+
+def eviocgname(length):
+    return 0x80000000 | (length << 16) | (ord('E') << 8) | 0x06
+
+
+def eviocgabs(axis):
+    return 0x80000000 | (24 << 16) | (ord('E') << 8) | (0x40 + axis)
+
+
+def check_serial(path=SERIAL_FILE):
+    with open(path, 'rb') as f:
+        actual = f.read().rstrip(b'\0').decode('ascii', 'replace')
+        ok = (actual == SERIAL) if SERIAL else actual.startswith('TITAN2')
+        if not ok:
+            raise SystemExit('this is not the reviewed phone')
+
+
+def fourcc(value):
+    return struct.pack('<I', value).decode('ascii', 'replace')
+
+
+def to_rgb(pixels, width, height, pitch, name):
+    """Packed RGB from a linear 32-bit frame."""
+    if name in ('XR24', 'AR24'):       # little-endian B G R X
+        red, blue = 2, 0
+    elif name in ('XB24', 'AB24'):     # little-endian R G B X
+        red, blue = 0, 2
+    else:
+        raise SystemExit('the frame format %s is not handled' % name)
+    rgb = bytearray(width * height * 3)
+    for y in range(height):
+        line = pixels[y * pitch:y * pitch + width * 4]
+        at = y * width * 3
+        rgb[at:at + width * 3:3] = line[red::4]
+        rgb[at + 1:at + width * 3:3] = line[1::4]
+        rgb[at + 2:at + width * 3:3] = line[blue::4]
+    return rgb
+
+
+def png_bytes(width, height, rgb):
+    def chunk(kind, data):
+        return struct.pack('>I', len(data)) + kind + data + struct.pack('>I', zlib.crc32(kind + data))
+    stride = width * 3
+    raw = bytearray((stride + 1) * height)
+    for y in range(height):
+        raw[y * (stride + 1) + 1:(y + 1) * (stride + 1)] = rgb[y * stride:(y + 1) * stride]
+    return b''.join((b'\x89PNG\r\n\x1a\n', chunk(b'IHDR', struct.pack('>IIBBBBB', width, height, 8, 2, 0, 0, 0)),
+                     chunk(b'IDAT', zlib.compress(bytes(raw), 1)), chunk(b'IEND', b'')))
+
+
+def showing_framebuffers(fd):
+    res = bytearray(64)
+    fcntl.ioctl(fd, GETRESOURCES, res)
+    count = struct.unpack_from('<I', res, 36)[0]
+    if not count:
+        return []
+    ids = (ctypes.c_uint32 * count)()
+    res = bytearray(64)
+    struct.pack_into('<Q', res, 8, ctypes.addressof(ids))
+    struct.pack_into('<I', res, 36, count)
+    fcntl.ioctl(fd, GETRESOURCES, res)
+    shown = []
+    for crtc_id in ids:
+        crtc = bytearray(104)
+        struct.pack_into('<I', crtc, 12, crtc_id)
+        fcntl.ioctl(fd, GETCRTC, crtc)
+        fb_id = struct.unpack_from('<I', crtc, 16)[0]
+        if fb_id:
+            shown.append(fb_id)
+    return shown
+
+
+def read_frame(fd, fb_id):
+    cmd = bytearray(104)
+    struct.pack_into('<I', cmd, 0, fb_id)
+    fcntl.ioctl(fd, GETFB2, cmd)
+    width, height, pixel_format = struct.unpack_from('<3I', cmd, 4)
+    handle = struct.unpack_from('<I', cmd, 20)[0]
+    pitch = struct.unpack_from('<I', cmd, 36)[0]
+    offset = struct.unpack_from('<I', cmd, 52)[0]
+    modifier = struct.unpack_from('<Q', cmd, 72)[0]
+    if not handle:
+        raise SystemExit('the kernel gave no handle for the frame: this needs root')
+    if modifier:
+        raise SystemExit('the frame is not linear: modifier %#x' % modifier)
+    prime = bytearray(struct.pack('<IIi', handle, os.O_CLOEXEC, -1))
+    fcntl.ioctl(fd, PRIME_TO_FD, prime)
+    buffer_fd = struct.unpack_from('<i', prime, 8)[0]
+    size = pitch * height + offset
+    mapped = mmap.mmap(buffer_fd, size, prot=mmap.PROT_READ, flags=mmap.MAP_SHARED)
+    try:
+        fcntl.ioctl(buffer_fd, DMA_BUF_SYNC, struct.pack('<Q', SYNC_READ))
+    except OSError:
+        pass
+    pixels = bytes(mapped[offset:size])
+    try:
+        fcntl.ioctl(buffer_fd, DMA_BUF_SYNC, struct.pack('<Q', SYNC_READ | SYNC_END))
+    except OSError:
+        pass
+    mapped.close()
+    os.close(buffer_fd)
+    return width, height, pitch, fourcc(pixel_format), pixels
+
+
+def shot(path):
+    for node in sorted(glob.glob('/dev/dri/card*')):
+        fd = os.open(node, os.O_RDWR | os.O_CLOEXEC)
+        try:
+            shown = showing_framebuffers(fd)
+        except OSError:
+            shown = []
+        if shown:
+            width, height, pitch, name, pixels = read_frame(fd, shown[0])
+            os.close(fd)
+            partial = path + '.part'
+            out = os.open(partial, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(out, 'wb') as f:
+                f.write(png_bytes(width, height, to_rgb(pixels, width, height, pitch, name)))
+            os.rename(partial, path)
+            print('%s %dx%d' % (path, width, height))
+            return 0
+        os.close(fd)
+    print('the display shows no frame: the screen may be off', file=sys.stderr)
+    return 1
+
+
+def device_named(name):
+    for path in sorted(glob.glob('/dev/input/event*')):
+        fd = os.open(path, os.O_RDWR | os.O_NONBLOCK)
+        buffer = bytearray(256)
+        try:
+            fcntl.ioctl(fd, eviocgname(256), buffer)
+            if bytes(buffer).split(b'\0', 1)[0].decode('ascii', 'replace') == name:
+                return fd
+        except OSError:
+            pass
+        os.close(fd)
+    raise SystemExit('no input device called %s' % name)
+
+
+def event(kind, code, value):
+    return struct.pack('@qqHHi', 0, 0, kind, code, value)
+
+
+def frame_of(*events):
+    return b''.join(event(*e) for e in events) + event(EV_SYN, SYN_REPORT, 0)
+
+
+def axis_maximum(fd, axis):
+    buffer = bytearray(24)
+    fcntl.ioctl(fd, eviocgabs(axis), buffer)
+    return struct.unpack_from('<i', buffer, 8)[0]
+
+
+def scale(pixel, maximum, size=FALLBACK_SIZE):
+    """A screen pixel in the touch panel's units."""
+    return max(0, min(maximum, round(pixel * maximum / (size - 1))))
+
+
+class Touch:
+    """One finger on the panel, in screen pixels."""
+
+    def __init__(self):
+        self.fd = device_named(TOUCH_DEVICE)
+        self.max_x = axis_maximum(self.fd, ABS_MT_POSITION_X)
+        self.max_y = axis_maximum(self.fd, ABS_MT_POSITION_Y)
+
+    def units(self, x, y):
+        return scale(x, self.max_x), scale(y, self.max_y)
+
+    def down(self, x, y):
+        x, y = self.units(x, y)
+        os.write(self.fd, frame_of((EV_ABS, ABS_MT_SLOT, 0), (EV_ABS, ABS_MT_TRACKING_ID, TRACKING_ID), (EV_ABS, ABS_MT_POSITION_X, x),
+                                   (EV_ABS, ABS_MT_POSITION_Y, y), (EV_ABS, ABS_MT_TOUCH_MAJOR, 8), (EV_ABS, ABS_MT_PRESSURE, 60),
+                                   (EV_KEY, BTN_TOUCH, 1), (EV_ABS, ABS_X, x), (EV_ABS, ABS_Y, y)))
+
+    def move(self, x, y):
+        x, y = self.units(x, y)
+        os.write(self.fd, frame_of((EV_ABS, ABS_MT_SLOT, 0), (EV_ABS, ABS_MT_POSITION_X, x), (EV_ABS, ABS_MT_POSITION_Y, y),
+                                   (EV_ABS, ABS_X, x), (EV_ABS, ABS_Y, y)))
+
+    def up(self):
+        os.write(self.fd, frame_of((EV_ABS, ABS_MT_SLOT, 0), (EV_ABS, ABS_MT_TRACKING_ID, -1), (EV_KEY, BTN_TOUCH, 0)))
+
+
+def tap(x, y, milliseconds=60):
+    touch = Touch()
+    touch.down(x, y)
+    time.sleep(milliseconds / 1000)
+    touch.up()
+
+
+def swipe(x1, y1, x2, y2, milliseconds=300):
+    touch = Touch()
+    touch.down(x1, y1)
+    steps = max(4, milliseconds // 16)
+    for step in range(1, steps + 1):
+        time.sleep(milliseconds / 1000 / steps)
+        touch.move(x1 + (x2 - x1) * step // steps, y1 + (y2 - y1) * step // steps)
+    touch.up()
+
+
+ALIASES = {'TAB': ('CTRL', 'I'), '>': ('SHIFT', 'DOT')}
+ALIASES.update({digit: ('RALT', letter) for digit, letter in zip('0123456789', 'QWERSDFXCV')})
+ALIASES.update({symbol: ('RALT', letter) for symbol, letter in {
+    '(': 'T', ')': 'Y', '-': 'U', '_': 'I', '/': 'O', ':': 'P', '@': 'A',
+    '*': 'G', '#': 'H', '+': 'J', '"': 'K', "'": 'L', '!': 'Z',
+    '.': 'B', ',': 'N', '?': 'M',
+}.items()})
+
+
+def press(name, milliseconds=80):
+    if name in ALIASES:
+        return chord(*ALIASES[name], milliseconds=milliseconds)
+    if name not in KEYS:
+        raise SystemExit('no key called %s' % name)
+    device, code = KEYS[name]
+    if code == KEY_SYSRQ:
+        raise SystemExit('that key can reach the kernel')
+    fd = device_named(device)
+    os.write(fd, frame_of((EV_KEY, code, 1)))
+    time.sleep(milliseconds / 1000)
+    os.write(fd, frame_of((EV_KEY, code, 0)))
+    os.close(fd)
+
+
+def chord(*names, milliseconds=80):
+    names = [part for name in names for part in ALIASES.get(name, (name,))]
+    if any(name not in KEYS or KEYS[name][1] == KEY_SYSRQ for name in names):
+        raise SystemExit('refusing an unknown or kernel key')
+    fds = {}
+    try:
+        for name in names:
+            device, code = KEYS[name]
+            if device not in fds:
+                fds[device] = device_named(device)
+            os.write(fds[device], frame_of((EV_KEY, code, 1)))
+            time.sleep(0.03)
+        time.sleep(milliseconds / 1000)
+        for name in reversed(names):
+            device, code = KEYS[name]
+            os.write(fds[device], frame_of((EV_KEY, code, 0)))
+            time.sleep(0.03)
+    finally:
+        for fd in fds.values():
+            os.close(fd)
+
+
+def type_text(text, milliseconds=80):
+    special = {' ': 'SPACE', '\t': 'TAB', '\n': 'ENTER', '\b': 'BACKSPACE'}
+    for char in text:
+        if char in LETTERS or char in special:
+            chord(special.get(char, char.upper()), milliseconds=milliseconds)
+        elif char.isupper():
+            chord('SHIFT', char, milliseconds=milliseconds)
+        elif char in ALIASES:
+            chord(char, milliseconds=milliseconds)
+        else:
+            raise SystemExit('no physical Titan 2 key for character %r' % char)
+
+
+def main(arguments):
+    check_serial()
+    command = arguments[0] if arguments else ''
+    if command == 'shot' and len(arguments) == 2:
+        return shot(arguments[1])
+    if command == 'key' and len(arguments) == 2:
+        name = arguments[1].upper()
+        return chord(*name.split('+')) if '+' in name else press(name)
+    if command == 'type' and len(arguments) == 2:
+        return type_text(arguments[1])
+    numbers = [int(a) for a in arguments[1:]]
+    if command == 'tap' and len(numbers) in (2, 3):
+        return tap(*numbers)
+    if command == 'swipe' and len(numbers) in (4, 5):
+        return swipe(*numbers)
+    raise SystemExit('usage: titan2-screen shot PATH | tap X Y [MS] | swipe X1 Y1 X2 Y2 [MS] | key NAME|CTRL+KEY | type TEXT')
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]) or 0)

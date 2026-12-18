@@ -1,0 +1,12 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Load the MT6878 LVTS thermal and MCUPM clock kernel driver before titan2-thermald.
+set -eu
+
+rel=$(uname -r)
+ko="/var/lib/titan2-native-dev/${rel}/work/titan2-thermal-dev/titan2-thermal-dev.ko"
+[ -f "$ko" ] || exit 0
+
+if [ ! -d /sys/module/titan2_thermal_dev ]; then
+	insmod "$ko"
+fi

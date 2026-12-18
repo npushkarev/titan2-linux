@@ -1,0 +1,88 @@
+---
+# Bluetooth. titan2-native-bluetooth.service runs titan2-bt-bridge: it gives the controller the address of the NVRAM
+# record, read from the modem's read-only nvdata mount, and makes hci0 for BlueZ through /dev/vhci.
+# titan2-native-bluetoothd.service runs BlueZ; the packaged bluetooth.service stays masked (Codex's hold). BlueZ's D-Bus
+# policy lets the bluetooth group in, so the desktop user joins it, from its next session.
+- name: Refuse before the modules are loaded and Wi-Fi's boot unit is installed
+  ansible.builtin.raw: >-
+    test -c /dev/stpbt && test -c /dev/vhci && test -f /etc/systemd/system/titan2-native-connectivity.service &&
+    dpkg-query -W bluez >/dev/null && echo READY
+  register: native_conn_bt_ready
+  changed_when: false
+  failed_when: "'READY' not in native_conn_bt_ready.stdout"
+- name: Read the boot target of this kernel
+  ansible.builtin.raw: >-
+    t=$(tr '\0' '\n' < /proc/1/cmdline | sed -n 's/^--unit=//p');
+    echo "${t:-titan2-native.target}"
+  register: native_conn_bt_target
+  changed_when: false
+  failed_when: native_conn_bt_target.stdout | trim is not match('^(native-r[0-9]+|titan2-native)\.target$')
+- name: Install the bridge
+  ansible.builtin.copy:
+    src: "{{ native_repo_root }}/platform-driver/native-connectivity/owner/titan2-bt-bridge"
+    dest: /usr/local/libexec/titan2-native/titan2-bt-bridge
+    mode: '0700'
+  tags: [bluetooth-bridge]
+- name: Install the units
+  ansible.builtin.copy:
+    src: "{{ item }}"
+    dest: /etc/systemd/system/{{ item }}
+    mode: '0644'
+  loop:
+    - titan2-native-bluetooth.service
+    - titan2-native-bluetoothd.service
+  tags: [bluetooth-unit]
+- name: Start the units with the boot targets
+  ansible.builtin.file:
+    src: /etc/systemd/system/{{ item.1 }}
+    dest: /etc/systemd/system/{{ item.0 }}.wants/{{ item.1 }}
+    state: link
+  loop: "{{ [native_conn_bt_target.stdout | trim, 'titan2-native.target'] | unique | product(['titan2-native-bluetooth.service', 'titan2-native-bluetoothd.service']) | list }}"
+  loop_control:
+    label: "{{ item.0 }} wants {{ item.1 }}"
+- name: Look for the desktop user and the bluetooth group
+  ansible.builtin.raw: getent passwd t2-lomiri >/dev/null && getent group bluetooth >/dev/null && echo FOUND || echo MISSING
+  register: native_conn_bt_user
+  changed_when: false
+- name: Let the desktop session reach BlueZ
+  ansible.builtin.user:
+    name: t2-lomiri
+    groups: bluetooth
+    append: true
+  when: "'FOUND' in native_conn_bt_user.stdout"
+- name: Reload and restart bluetoothd when updating unit only
+  ansible.builtin.raw: |
+    systemctl daemon-reload
+    systemctl restart titan2-native-bluetoothd.service
+    sleep 1
+    systemctl is-active titan2-native-bluetoothd.service
+  changed_when: true
+  tags: [never, bluetooth-unit]
+- name: Start Bluetooth now
+  ansible.builtin.raw: |
+    systemctl daemon-reload
+    systemctl restart titan2-native-bluetooth.service
+    i=0
+    while [ $i -lt 20 ] && [ ! -e /sys/class/bluetooth/hci0 ]; do sleep 1; i=$((i + 1)); done
+    systemctl restart titan2-native-bluetoothd.service
+    sleep 3
+    journalctl -u titan2-native-bluetooth.service -n 3 --no-pager -o cat
+    echo "bridge=$(systemctl is-active titan2-native-bluetooth.service) bluetoothd=$(systemctl is-active titan2-native-bluetoothd.service)"
+  register: native_conn_bt_start
+  changed_when: true
+  tags: [bluetooth-bridge]
+- name: Power the controller on through BlueZ and count what a scan sees, without names or addresses
+  ansible.builtin.raw: |
+    bluetoothctl power on >/dev/null 2>&1
+    bluetoothctl show | grep -E 'Powered|Discovering|Pairable' | sed 's/^[[:space:]]*//'
+    echo "devices seen in 10 s: $(timeout 15 bluetoothctl --timeout 10 scan on 2>/dev/null | grep -c 'NEW.* Device')"
+  register: native_conn_bt_check
+  changed_when: false
+- name: Show it
+  ansible.builtin.debug:
+    msg: "{{ native_conn_bt_start.stdout_lines + native_conn_bt_check.stdout_lines }}"
+- name: Refuse a controller BlueZ cannot power on
+  ansible.builtin.assert:
+    that:
+      - "'bridge=active bluetoothd=active' in native_conn_bt_start.stdout"
+      - "'Powered: yes' in native_conn_bt_check.stdout"

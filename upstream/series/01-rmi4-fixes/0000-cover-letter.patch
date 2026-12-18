@@ -1,0 +1,34 @@
+From 6ebf358c4ea8e3f19a8ff4b60f8681aeaa2b805e Mon Sep 17 00:00:00 2001
+From: Nikita Pushkarev <nikita79194106849@gmail.com>
+Date: Fri, 18 Dec 2026 09:56:38 +0300
+Subject: [PATCH 0/4] Input: rmi4 - I2C transport and F12 bounds/error-handling fixes
+
+This series fixes four defensive error-handling and bounds issues in the
+Synaptics RMI4 I2C transport and F12 sensor driver found during native
+Linux 7.2 bring-up on a Synaptics RMI4 touchscreen and trackpad:
+
+1. Reject transfer lengths in rmi_i2c_{read,write}_block() that would
+   silently truncate when stored in u16 struct i2c_msg.len.
+2. Invalidate the cached page in rmi_set_page() if the page-select write
+   fails so subsequent transfers re-select the page.
+3. Propagate rmi_driver_resume() errors from rmi_i2c_runtime_resume()
+   and disable the supplies on failure so runtime PM and regulator
+   counts remain consistent.
+4. Validate control20 register size against subpacket_offset in
+   rmi_f12_config() before reading or writing the EnableDribble byte.
+
+Nikita Pushkarev (4):
+  Input: rmi4 - i2c: reject message lengths that truncate u16
+    i2c_msg.len
+  Input: rmi4 - i2c: invalidate cached page after failed page switch
+  Input: rmi4 - i2c: propagate runtime resume error and balance
+    regulators
+  Input: rmi4 - f12: reject undersized control20 dribble register
+
+ drivers/input/rmi4/rmi_f12.c | 10 +++++++---
+ drivers/input/rmi4/rmi_i2c.c | 21 ++++++++++++++++++---
+ 2 files changed, 25 insertions(+), 6 deletions(-)
+
+-- 
+2.53.0
+

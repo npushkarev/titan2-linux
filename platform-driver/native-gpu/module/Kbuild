@@ -1,0 +1,13 @@
+# Panthor and the subsystems R89 did not select, as loadable modules against the R89 SDK.
+# Load order: gpu-sched drm_exec drm_gpuvm titan2-gpueb(stage=2 keep=1) titan2-panthor.
+ccflags-y += -Wno-error -I$(src)
+
+obj-m += titan2-gpueb.o gpu-sched.o drm_exec.o drm_gpuvm.o titan2-panthor.o
+gpu-sched-y := sched_main.o sched_fence.o sched_entity.o sched_rq.o
+
+titan2-panthor-y := panthor_device.o panthor_drv.o panthor_fw.o panthor_gem.o panthor_gpu.o \
+	panthor_heap.o panthor_hw.o panthor_mmu.o panthor_pwr.o panthor_sched.o \
+	t2_devfreq.o t2_fw.o io-pgtable.o io-pgtable-arm.o iommu-pages.o
+
+CFLAGS_panthor_fw.o := -include $(src)/t2_fw_shim.h
+CFLAGS_io-pgtable.o := -DCONFIG_IOMMU_IO_PGTABLE_LPAE

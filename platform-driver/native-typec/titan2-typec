@@ -1,0 +1,690 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""MT6375 USB-C TCPC, USB-PD Sink, MT6375 ADC, SC8541 pump telemetry, and ET7480 headset switch.
+
+All I2C transfers stay within titan2-i2c-dev's 16-byte PIO FIFO limit.
+
+  titan2-typec status                     print full JSON status (read-only + ADC oneshot)
+  titan2-typec init-lowpower              apply vendor MT6375 TCPC wake/idle hygiene
+  titan2-typec pd-negotiate [--max-mv N]  probe/negotiate a safe USB-PD Sink Fixed PDO
+  titan2-typec headset status|usb|audio|auto [--force]
+"""
+import argparse
+import ctypes
+import fcntl
+import glob
+import json
+import os
+import sys
+import time
+
+I2C_RDWR, I2C_M_RD = 0x0707, 0x0001
+MAX_I2C_CHUNK = 16
+
+I2C5_BUS = '/sys/bus/platform/devices/11280000.i2c'   # MT6375 PMU/ADC (0x34) + TCPC (0x4e)
+I2C6_BUS = '/sys/bus/platform/devices/11c20000.i2c'   # ET7480 Type-C audio switch (0x42)
+I2C11_BUS = '/sys/bus/platform/devices/11d71000.i2c'  # SC8541 2:1 charge pump (0x6f)
+
+MT6375_PMU_ADDR = 0x34
+MT6375_TCPC_ADDR = 0x4e
+ET7480_ADDR = 0x42
+SC8541_ADDR = 0x6f
+
+# Standard TCPCI v1.0 / v1.2 + MT6375 vendor registers (tcpc_mt6375.c / std_tcpci_v10.h)
+REG_VID = 0x00
+REG_PID = 0x02
+REG_DID = 0x04
+REG_TYPEC_REV = 0x06
+REG_ALERT = 0x10
+REG_ALERT_MASK = 0x12
+REG_TCPC_CTRL = 0x19
+REG_ROLE_CTRL = 0x1a
+REG_FAULT_CTRL = 0x1b
+REG_POWER_CTRL = 0x1c
+REG_CC_STATUS = 0x1d
+REG_POWER_STATUS = 0x1e
+REG_FAULT_STATUS = 0x1f
+REG_MSG_HDR_INFO = 0x2e
+REG_RX_DETECT = 0x2f
+REG_RX_BYTE_CNT = 0x30
+REG_RX_DATA = 0x34
+REG_TRANSMIT = 0x50
+REG_TX_BYTE_CNT = 0x51
+
+MT6375_PHYCTRL1 = 0x80
+MT6375_PHYCTRL2 = 0x81
+MT6375_PHYCTRL3 = 0x82
+MT6375_PHYCTRL7 = 0x86
+MT6375_PHYCTRL8 = 0x89
+MT6375_SYSCTRL1 = 0x8f
+MT6375_SYSCTRL2 = 0x90
+MT6375_MTST3 = 0xa1
+MT6375_PHYCTRL9 = 0xac
+MT6375_WATCHDOGCTRL = 0xbe
+
+ALERT_CC_STATUS = 1 << 0
+ALERT_POWER_STATUS = 1 << 1
+ALERT_RX_STATUS = 1 << 2
+ALERT_RX_HARD_RST = 1 << 3
+ALERT_TX_FAILED = 1 << 4
+ALERT_TX_DISCARDED = 1 << 5
+ALERT_TX_SUCCESS = 1 << 6
+ALERT_FAULT = 1 << 9
+ALERT_RX_OVERFLOW = 1 << 10
+
+TCPC_CTRL_PLUG_ORIENT = 1 << 0
+POWER_CTRL_BLEED_DISC_EN = 1 << 3
+MT6375_MSK_PRLRSTB = 1 << 1
+MT6375_MSK_VBUSDISCHG_OPT = 1 << 6
+MT6375_MSK_CABLE_TYPEC = 1 << 4
+MT6375_MSK_CABLE_TYPEA = 1 << 5
+
+# USB-PD 2.0 / 3.0 message types
+PD_CTRL_GOOD_CRC = 0x01
+PD_CTRL_ACCEPT = 0x03
+PD_CTRL_REJECT = 0x04
+PD_CTRL_PS_RDY = 0x06
+PD_CTRL_GET_SOURCE_CAP = 0x07
+PD_CTRL_GET_SINK_CAP = 0x08
+PD_CTRL_WAIT = 0x0c
+PD_CTRL_SOFT_RESET = 0x0d
+
+PD_DATA_SOURCE_CAP = 0x01
+PD_DATA_REQUEST = 0x02
+PD_DATA_SINK_CAP = 0x04
+
+# MT6375 ADC registers (bank 1 = 0x34, mt6375-adc.c)
+ADC_REG_CFG1 = 0xa4
+ADC_REG_CFG3 = 0xa6
+ADC_REG_CH1RPTH = 0xaa
+ADC_CHANNELS = (
+    (1, 'vbus_mv', 6250, 1000, 0),
+    (3, 'vsys_mv', 1250, 1000, 0),
+    (4, 'vbat_mv', 1250, 1000, 0),
+    (5, 'ibus_ma', 2500, 1000, 0),
+    (6, 'ibat_ma', 2500, 1000, 0),
+    (8, 'temp_jc_c', 1, 1, -56),
+    (11, 'pd_vbus_mv', 25000, 1000, 0),
+    (12, 'cc1_mv', 2500, 1000, 0),
+    (13, 'cc2_mv', 2500, 1000, 0),
+    (14, 'sbu1_mv', 2500, 1000, 0),
+    (15, 'sbu2_mv', 2500, 1000, 0),
+)
+
+# ET7480 / FSA4480-compatible Type-C analog audio switch (0x42 on I2C6)
+ET_REG_DEVID = 0x00
+ET_REG_SW_EN = 0x04
+ET_REG_SW_SEL = 0x05
+ET_REG_SW_STAT0 = 0x06
+ET_REG_SW_STAT1 = 0x07
+ET_REG_FUNC_EN = 0x12
+ET_REG_JACK_STAT = 0x17
+ET_DEVID_ET7480 = 0x59
+
+# SC8541 2:1 charge pump (0x6f on I2C11)
+SC_REG_VBAT_OVP = 0x00
+SC_REG_VBUS_OVP = 0x04
+SC_REG_IBUS_OCP = 0x0c
+SC_REG_CHG_CTRL = 0x0e
+SC_REG_ADC_CTRL = 0x15
+SC_REG_INT_STAT = 0x19
+SC_REG_INT_FLAG = 0x1a
+SC_REG_DEVID = 0x36
+SC_DEVID_SC8541 = 0x66
+
+SAFE_MAX_PD_MV = 9000   # MT6375 buck OVP is 14500 mV; 9V/2A=18W is safely within buck envelope
+SAFE_MAX_PD_MA = 3000
+
+
+class Msg(ctypes.Structure):
+    _fields_ = [('addr', ctypes.c_uint16), ('flags', ctypes.c_uint16),
+                ('len', ctypes.c_uint16), ('buf', ctypes.POINTER(ctypes.c_uint8))]
+
+
+class Rdwr(ctypes.Structure):
+    _fields_ = [('msgs', ctypes.POINTER(Msg)), ('nmsgs', ctypes.c_uint32)]
+
+
+class I2CBus:
+    """Chunked /dev/i2c-* transport respecting titan2-i2c-dev's 16-byte FIFO limit."""
+
+    def __init__(self, platform_path):
+        names = glob.glob(platform_path + '/i2c-*')
+        if len(names) != 1:
+            raise OSError('no I2C adapter under ' + platform_path)
+        self.dev = open('/dev/' + os.path.basename(names[0]), 'r+b', buffering=0)
+
+    def close(self):
+        self.dev.close()
+
+    def read(self, addr, reg, count=1):
+        out = bytearray()
+        offset = 0
+        while offset < count:
+            chunk = min(MAX_I2C_CHUNK, count - offset)
+            cmd = (ctypes.c_uint8 * 1)(reg + offset)
+            buf = (ctypes.c_uint8 * chunk)()
+            msgs = (Msg * 2)(Msg(addr, 0, 1, cmd), Msg(addr, I2C_M_RD, chunk, buf))
+            fcntl.ioctl(self.dev, I2C_RDWR, Rdwr(msgs, 2))
+            out.extend(buf)
+            offset += chunk
+        return bytes(out)
+
+    def write(self, addr, reg, data):
+        payload = bytes(data)
+        offset = 0
+        while offset < len(payload):
+            chunk = payload[offset:offset + MAX_I2C_CHUNK - 1]
+            arr = (ctypes.c_uint8 * (1 + len(chunk)))(reg + offset, *chunk)
+            fcntl.ioctl(self.dev, I2C_RDWR, Rdwr((Msg * 1)(Msg(addr, 0, len(arr), arr)), 1))
+            offset += len(chunk)
+
+
+def decode_cc_status(cc_reg, power_reg, mtst3=0):
+    """Decode TCPCI CC_STATUS (0x1d) and POWER_STATUS (0x1e)."""
+    looking = bool(cc_reg & (1 << 5))
+    connect_result = (cc_reg >> 4) & 1  # 1 = presenting Rd (Sink), 0 = presenting Rp (Source)
+    cc1_raw = cc_reg & 0x03
+    cc2_raw = (cc_reg >> 2) & 0x03
+
+    if connect_result:
+        names = {0: 'open', 1: 'snk_default', 2: 'snk_1_5a', 3: 'snk_3_0a'}
+        rp_table = {0: 0, 1: 500, 2: 1500, 3: 3000}
+    else:
+        names = {0: 'open', 1: 'ra', 2: 'rd', 3: 'reserved'}
+        rp_table = {0: 0, 1: 0, 2: 0, 3: 0}
+
+    cc1 = names[cc1_raw]
+    cc2 = names[cc2_raw]
+
+    orientation = 'none'
+    rp_ma = 0
+    accessory = None
+    if not connect_result and cc1 == 'ra' and cc2 == 'ra':
+        orientation = 'audio_accessory'
+        accessory = 'analog_audio'
+    elif not connect_result and cc1 == 'rd' and cc2 == 'rd':
+        orientation = 'debug_accessory'
+        accessory = 'debug'
+    elif connect_result and cc1_raw != 0 and cc2_raw != 0:
+        orientation = 'debug_accessory'
+        accessory = 'debug'
+        rp_ma = max(rp_table[cc1_raw], rp_table[cc2_raw])
+    elif cc1_raw != 0 and cc2_raw == 0:
+        orientation = 'cc1'
+        rp_ma = rp_table[cc1_raw]
+    elif cc2_raw != 0 and cc1_raw == 0:
+        orientation = 'cc2'
+        rp_ma = rp_table[cc2_raw]
+
+    return {
+        'looking_for_connection': looking,
+        'role': 'sink' if connect_result else 'source',
+        'cc1': cc1,
+        'cc2': cc2,
+        'orientation': orientation,
+        'accessory': accessory,
+        'rp_ma': rp_ma,
+        'vbus_present': bool(power_reg & (1 << 2)),
+        'vbus_detect_en': bool(power_reg & (1 << 3)),
+        'sinking_vbus': bool(power_reg & (1 << 0)),
+        'sourcing_vbus': bool(power_reg & (1 << 4)),
+        'vconn_present': bool(power_reg & (1 << 1)),
+        'cable_typec': bool(mtst3 & MT6375_MSK_CABLE_TYPEC),
+        'cable_typea': bool(mtst3 & MT6375_MSK_CABLE_TYPEA),
+    }
+
+
+def decode_pdo(raw):
+    """Decode one 32-bit USB-PD Source_Capabilities PDO."""
+    kind = (raw >> 30) & 0x3
+    if kind == 0:
+        mv = ((raw >> 10) & 0x3ff) * 50
+        ma = (raw & 0x3ff) * 10
+        return {
+            'type': 'fixed',
+            'voltage_mv': mv,
+            'max_current_ma': ma,
+            'max_power_mw': (mv * ma) // 1000,
+            'usb_comms': bool(raw & (1 << 26)),
+            'dual_role_power': bool(raw & (1 << 29)),
+            'dual_role_data': bool(raw & (1 << 25)),
+            'raw': f'0x{raw:08x}',
+        }
+    if kind == 1:
+        return {
+            'type': 'battery',
+            'min_mv': ((raw >> 10) & 0x3ff) * 50,
+            'max_mv': ((raw >> 20) & 0x3ff) * 50,
+            'max_power_mw': (raw & 0x3ff) * 250,
+            'raw': f'0x{raw:08x}',
+        }
+    if kind == 2:
+        return {
+            'type': 'variable',
+            'min_mv': ((raw >> 10) & 0x3ff) * 50,
+            'max_mv': ((raw >> 20) & 0x3ff) * 50,
+            'max_current_ma': (raw & 0x3ff) * 10,
+            'raw': f'0x{raw:08x}',
+        }
+    # Augmented PDO (PPS)
+    apdo_sub = (raw >> 28) & 0x3
+    if apdo_sub == 0:
+        return {
+            'type': 'pps',
+            'min_mv': ((raw >> 8) & 0xff) * 100,
+            'max_mv': ((raw >> 17) & 0xff) * 100,
+            'max_current_ma': (raw & 0x7f) * 50,
+            'raw': f'0x{raw:08x}',
+        }
+    return {'type': 'apdo_unknown', 'raw': f'0x{raw:08x}'}
+
+
+def choose_fixed_pdo(pdos, max_mv=SAFE_MAX_PD_MV, max_ma=SAFE_MAX_PD_MA):
+    """Pick the best safe Fixed PDO (highest power within voltage/current ceiling)."""
+    best = None
+    for idx, pdo in enumerate(pdos, start=1):
+        if pdo.get('type') != 'fixed':
+            continue
+        mv = pdo['voltage_mv']
+        if not 4750 <= mv <= max_mv:
+            continue
+        req_ma = min(pdo['max_current_ma'], max_ma)
+        if req_ma < 100:
+            continue
+        power = (mv * req_ma) // 1000
+        # Prefer higher power; on ties prefer higher voltage (lower cable I^2R loss)
+        key = (power, mv, req_ma)
+        if best is None or key > best[0]:
+            best = (key, idx, mv, req_ma, pdo['max_current_ma'])
+    if best is None:
+        return None
+    _, pos, mv, req_ma, src_ma = best
+    return {'object_position': pos, 'voltage_mv': mv, 'current_ma': req_ma,
+            'source_max_ma': src_ma, 'power_mw': (mv * req_ma) // 1000}
+
+
+def build_fixed_rdo(object_position, op_ma, max_ma=None):
+    """Build a Fixed Supply USB-PD Request Data Object keeping USB data alive."""
+    if not 1 <= object_position <= 7:
+        raise ValueError('object_position out of range')
+    if max_ma is None:
+        max_ma = op_ma
+    op_units = min(0x3ff, max(0, op_ma // 10))
+    max_units = min(0x3ff, max(0, max_ma // 10))
+    # Bit 26: USB Communications Capable = 1, Bit 24: No USB Suspend = 1
+    return (object_position << 28) | (1 << 26) | (1 << 24) | (op_units << 10) | max_units
+
+
+def pd_header(msg_type, msg_id=0, num_obj=0, spec_rev=1, power_role=0, data_role=0):
+    """Build a 16-bit USB-PD Message Header (default Sink/UFP/PD2.0)."""
+    return (((num_obj & 0x7) << 12) | ((msg_id & 0x7) << 9) | ((power_role & 1) << 8) |
+            ((spec_rev & 0x3) << 6) | ((data_role & 1) << 5) | (msg_type & 0x1f))
+
+
+def parse_pd_header(hdr):
+    return {
+        'extended': bool(hdr & (1 << 15)),
+        'num_obj': (hdr >> 12) & 0x7,
+        'msg_id': (hdr >> 9) & 0x7,
+        'power_role': (hdr >> 8) & 1,
+        'spec_rev': (hdr >> 6) & 0x3,
+        'data_role': (hdr >> 5) & 1,
+        'msg_type': hdr & 0x1f,
+    }
+
+
+def read_mt6375_tcpc(bus):
+    vid = int.from_bytes(bus.read(MT6375_TCPC_ADDR, REG_VID, 2), 'little')
+    pid = int.from_bytes(bus.read(MT6375_TCPC_ADDR, REG_PID, 2), 'little')
+    if vid != 0x29cf or pid != 0x6375:
+        raise OSError(f'unexpected TCPC VID/PID {vid:#x}/{pid:#x}')
+    did = int.from_bytes(bus.read(MT6375_TCPC_ADDR, REG_DID, 2), 'little')
+    rev = int.from_bytes(bus.read(MT6375_TCPC_ADDR, REG_TYPEC_REV, 2), 'little')
+    cc = bus.read(MT6375_TCPC_ADDR, REG_CC_STATUS, 1)[0]
+    pwr = bus.read(MT6375_TCPC_ADDR, REG_POWER_STATUS, 1)[0]
+    flt = bus.read(MT6375_TCPC_ADDR, REG_FAULT_STATUS, 1)[0]
+    pctrl = bus.read(MT6375_TCPC_ADDR, REG_POWER_CTRL, 1)[0]
+    sys1 = bus.read(MT6375_TCPC_ADDR, MT6375_SYSCTRL1, 1)[0]
+    mtst3 = bus.read(MT6375_TCPC_ADDR, MT6375_MTST3, 1)[0]
+    info = decode_cc_status(cc, pwr, mtst3)
+    info.update({
+        'vid': f'0x{vid:04x}',
+        'pid': f'0x{pid:04x}',
+        'did': f'0x{did:04x}',
+        'typec_rev': f'{(rev >> 4) & 0xf}.{rev & 0xf}',
+        'fault_status': flt,
+        'bleed_discharge_en': bool(pctrl & POWER_CTRL_BLEED_DISC_EN),
+        'autoidle_en': bool(sys1 & (1 << 3)),
+        'shipping_off': bool(sys1 & (1 << 5)),
+    })
+    return info
+
+
+def init_tcpc_lowpower(bus):
+    """Apply vendor mt6375_tcpc_init wake, PHY timing, and low-Iq settings without touching ROLE_CTRL."""
+    vid = int.from_bytes(bus.read(MT6375_TCPC_ADDR, REG_VID, 2), 'little')
+    pid = int.from_bytes(bus.read(MT6375_TCPC_ADDR, REG_PID, 2), 'little')
+    if vid != 0x29cf or pid != 0x6375:
+        raise OSError(f'unexpected TCPC VID/PID {vid:#x}/{pid:#x}')
+    # Vendor PHY timing defaults (tcpc_mt6375.c:1449-1461)
+    for reg, val in ((MT6375_PHYCTRL1, 0x74), (MT6375_PHYCTRL2, 0x3a),
+                     (MT6375_PHYCTRL3, 0x82), (MT6375_PHYCTRL7, 0x36),
+                     (MT6375_PHYCTRL9, 0x3c)):
+        bus.write(MT6375_TCPC_ADDR, reg, [val])
+    # Enable auto discharge timer (saves ~12 mA Iq) & disable bleed discharge (saves ~2 mA)
+    wdt = bus.read(MT6375_TCPC_ADDR, MT6375_WATCHDOGCTRL, 1)[0]
+    bus.write(MT6375_TCPC_ADDR, MT6375_WATCHDOGCTRL, [wdt | MT6375_MSK_VBUSDISCHG_OPT])
+    pctrl = bus.read(MT6375_TCPC_ADDR, REG_POWER_CTRL, 1)[0]
+    bus.write(MT6375_TCPC_ADDR, REG_POWER_CTRL, [pctrl & ~POWER_CTRL_BLEED_DISC_EN])
+    # SHIPPING off, AUTOIDLE enable, timeout 6.4 ms
+    bus.write(MT6375_TCPC_ADDR, MT6375_SYSCTRL1, [0xb8])
+    time.sleep(0.002)
+    # Keep VBUS detect & BMC IO oscillator enabled for PD
+    bus.write(MT6375_TCPC_ADDR, MT6375_SYSCTRL2, [0x03])
+    bus.write(MT6375_TCPC_ADDR, REG_FAULT_STATUS, [0xff])
+    bus.write(MT6375_TCPC_ADDR, REG_ALERT, [0xff, 0xff])
+    return read_mt6375_tcpc(bus)
+
+
+def read_mt6375_adc(bus, sleep_fn=time.sleep, names=None):
+    """Read MT6375 ADC channels via safe oneshot conversion on 0x34.
+    When names is provided, only those channel names are converted to save I2C traffic."""
+    if (bus.read(MT6375_PMU_ADDR, 0x00, 1)[0] & 0xf0) != 0x70:
+        raise OSError('chip at 0x34 is not an MT6375')
+    wanted = set(names) if names is not None else None
+    out = {}
+    for cid, name, snum, sden, offset in ADC_CHANNELS:
+        if wanted is not None and name not in wanted:
+            continue
+        bus.write(MT6375_PMU_ADDR, ADC_REG_CFG3, [cid << 4])
+        sleep_fn(0.005)
+        for _ in range(10):
+            if (bus.read(MT6375_PMU_ADDR, ADC_REG_CFG3, 1)[0] & 0xf0) == 0:
+                break
+            sleep_fn(0.001)
+        raw = int.from_bytes(bus.read(MT6375_PMU_ADDR, ADC_REG_CH1RPTH + (cid - 1) * 2, 2), 'big')
+        val = (raw + offset) * snum / sden
+        out[name] = round(val, 1)
+    return out
+
+
+def _tcpc_tx(bus, hdr, objs=(), retries=3):
+    payload = bytearray()
+    payload.append(2 + 4 * len(objs))
+    payload.extend(int(hdr).to_bytes(2, 'little'))
+    for obj in objs:
+        payload.extend(int(obj).to_bytes(4, 'little'))
+    bus.write(MT6375_TCPC_ADDR, REG_TX_BYTE_CNT, payload)
+    bus.write(MT6375_TCPC_ADDR, REG_TRANSMIT, [((retries & 0x3) << 4) | 0])
+
+
+def _tcpc_rx(bus):
+    head = bus.read(MT6375_TCPC_ADDR, REG_RX_BYTE_CNT, 4)
+    cnt, ftype = head[0], head[1]
+    hdr = int.from_bytes(head[2:4], 'little')
+    nbytes = max(0, cnt - 3)
+    raw = bus.read(MT6375_TCPC_ADDR, REG_RX_DATA, nbytes) if nbytes else b''
+    objs = [int.from_bytes(raw[i:i + 4], 'little') for i in range(0, len(raw) - (len(raw) % 4), 4)]
+    return ftype, hdr, objs
+
+
+def negotiate_pd_sink(bus, max_mv=SAFE_MAX_PD_MV, max_ma=SAFE_MAX_PD_MA,
+                      timeout_s=0.8, clock=time.monotonic, sleep_fn=time.sleep):
+    """Probe USB-PD Source_Capabilities and negotiate a safe Fixed PDO without Hard Reset."""
+    max_mv = min(int(max_mv), SAFE_MAX_PD_MV)
+    max_ma = min(int(max_ma), SAFE_MAX_PD_MA)
+    tcpc = init_tcpc_lowpower(bus)
+    if tcpc['orientation'] not in ('cc1', 'cc2') or not tcpc['vbus_present']:
+        return {'pd_active': False, 'reason': 'no_sink_cc_or_vbus', 'tcpc': tcpc}
+
+    orient = 1 if tcpc['orientation'] == 'cc2' else 0
+    # Pulse protocol reset on PHYCTRL8 bit 1 so message IDs start fresh
+    p8 = bus.read(MT6375_TCPC_ADDR, MT6375_PHYCTRL8, 1)[0]
+    bus.write(MT6375_TCPC_ADDR, MT6375_PHYCTRL8, [p8 & ~MT6375_MSK_PRLRSTB])
+    sleep_fn(0.002)
+    bus.write(MT6375_TCPC_ADDR, MT6375_PHYCTRL8, [p8 | MT6375_MSK_PRLRSTB])
+
+    ctrl = bus.read(MT6375_TCPC_ADDR, REG_TCPC_CTRL, 1)[0]
+    bus.write(MT6375_TCPC_ADDR, REG_TCPC_CTRL, [(ctrl & ~TCPC_CTRL_PLUG_ORIENT) | orient])
+    bus.write(MT6375_TCPC_ADDR, REG_MSG_HDR_INFO, [0x02])  # Sink / PD2.0 / UFP
+    bus.write(MT6375_TCPC_ADDR, REG_RX_DETECT, [0x21])     # SOP + HardReset detect
+    bus.write(MT6375_TCPC_ADDR, REG_ALERT, [0xff, 0xff])
+
+    msg_id = 0
+    _tcpc_tx(bus, pd_header(PD_CTRL_GET_SOURCE_CAP, msg_id=msg_id))
+    msg_id = (msg_id + 1) & 7
+
+    source_pdos = []
+    chosen = None
+    accepted = False
+    ps_rdy = False
+    reason = 'timeout'
+    deadline = clock() + timeout_s
+
+    try:
+        while clock() < deadline:
+            al = int.from_bytes(bus.read(MT6375_TCPC_ADDR, REG_ALERT, 2), 'little')
+            if not al:
+                sleep_fn(0.005)
+                continue
+            if al & ALERT_RX_STATUS:
+                ftype, hdr, objs = _tcpc_rx(bus)
+                bus.write(MT6375_TCPC_ADDR, REG_ALERT, [al & 0xff, (al >> 8) & 0xff])
+                if ftype == 0:
+                    parsed = parse_pd_header(hdr)
+                    mtype, nobj = parsed['msg_type'], parsed['num_obj']
+                    if nobj > 0 and mtype == PD_DATA_SOURCE_CAP:
+                        source_pdos = [decode_pdo(o) for o in objs[:nobj]]
+                        chosen = choose_fixed_pdo(source_pdos, max_mv=max_mv, max_ma=max_ma)
+                        if chosen is None:
+                            reason = 'no_compatible_pdo'
+                            break
+                        rdo = build_fixed_rdo(chosen['object_position'], chosen['current_ma'], chosen['current_ma'])
+                        _tcpc_tx(bus, pd_header(PD_DATA_REQUEST, msg_id=msg_id, num_obj=1), (rdo,))
+                        msg_id = (msg_id + 1) & 7
+                    elif nobj == 0 and mtype == PD_CTRL_ACCEPT:
+                        accepted = True
+                    elif nobj == 0 and mtype == PD_CTRL_PS_RDY:
+                        ps_rdy = True
+                        reason = 'negotiated'
+                        break
+                    elif nobj == 0 and mtype == PD_CTRL_REJECT:
+                        reason = 'rejected'
+                        break
+                    elif nobj == 0 and mtype == PD_CTRL_GET_SINK_CAP:
+                        # Advertise 5V/3A + 9V/2A Fixed Sink Caps (USB Comms Capable=1)
+                        sink_5v = (1 << 26) | ((5000 // 50) << 10) | (3000 // 10)
+                        sink_9v = ((9000 // 50) << 10) | (2000 // 10)
+                        _tcpc_tx(bus, pd_header(PD_DATA_SINK_CAP, msg_id=msg_id, num_obj=2), (sink_5v, sink_9v))
+                        msg_id = (msg_id + 1) & 7
+                continue
+
+            bus.write(MT6375_TCPC_ADDR, REG_ALERT, [al & 0xff, (al >> 8) & 0xff])
+            if (al & ALERT_TX_FAILED) and not source_pdos:
+                reason = 'no_pd_partner'
+                break
+            if al & ALERT_RX_HARD_RST:
+                reason = 'hard_reset'
+                break
+    finally:
+        bus.write(MT6375_TCPC_ADDR, REG_RX_DETECT, [0x00])
+
+    return {
+        'pd_active': bool(accepted and ps_rdy and chosen is not None),
+        'reason': reason,
+        'source_pdos': source_pdos,
+        'contract': chosen if (accepted and ps_rdy) else None,
+        'accepted': accepted,
+        'ps_rdy': ps_rdy,
+        'tcpc': tcpc,
+    }
+
+
+def read_sc8541(bus):
+    """Read-only telemetry from SC8541 2:1 charge pump at 0x6f on I2C11."""
+    devid = bus.read(SC8541_ADDR, SC_REG_DEVID, 1)[0]
+    if devid != SC_DEVID_SC8541:
+        raise OSError(f'unexpected SC854x DEVID {devid:#x}')
+    chg_ctrl = bus.read(SC8541_ADDR, SC_REG_CHG_CTRL, 1)[0]
+    adc_ctrl = bus.read(SC8541_ADDR, SC_REG_ADC_CTRL, 1)[0]
+    vbat_ovp = bus.read(SC8541_ADDR, SC_REG_VBAT_OVP, 1)[0]
+    vbus_ovp = bus.read(SC8541_ADDR, SC_REG_VBUS_OVP, 1)[0]
+    ibus_ocp = bus.read(SC8541_ADDR, SC_REG_IBUS_OCP, 1)[0]
+    int_stat = bus.read(SC8541_ADDR, SC_REG_INT_STAT, 1)[0]
+    int_flag = bus.read(SC8541_ADDR, SC_REG_INT_FLAG, 1)[0]
+    return {
+        'chip': 'SC8541',
+        'devid': f'0x{devid:02x}',
+        'charge_pump_enabled': bool(chg_ctrl & (1 << 7)),
+        'adc_enabled': bool(adc_ctrl & (1 << 7)),
+        'vbat_ovp_raw': f'0x{vbat_ovp:02x}',
+        'vbus_ovp_raw': f'0x{vbus_ovp:02x}',
+        'ibus_ocp_raw': f'0x{ibus_ocp:02x}',
+        'int_stat': f'0x{int_stat:02x}',
+        'int_flag': f'0x{int_flag:02x}',
+    }
+
+
+def decode_et7480(devid, sw_en, sw_sel, sw_stat0, sw_stat1, jack_stat):
+    if devid != ET_DEVID_ET7480:
+        raise OSError(f'unexpected ET7480 DEVID {devid:#x}')
+    dp_route = (sw_stat0 >> 2) & 0x3
+    dn_route = sw_stat0 & 0x3
+    if dp_route == 1 and dn_route == 1:
+        mode = 'usb'
+    elif dp_route == 2 and dn_route == 2:
+        mode = 'audio'
+    elif dp_route == 0 and dn_route == 0:
+        mode = 'open'
+    else:
+        mode = 'mixed'
+    jack_names = {0x01: 'none', 0x02: '3pole', 0x04: '4pole_ctia', 0x08: '4pole_omtp'}
+    return {
+        'chip': 'ET7480',
+        'devid': f'0x{devid:02x}',
+        'mode': mode,
+        'enabled': bool(sw_en & 0x80),
+        'sw_en': f'0x{sw_en:02x}',
+        'sw_sel': f'0x{sw_sel:02x}',
+        'sw_stat0': f'0x{sw_stat0:02x}',
+        'sw_stat1': f'0x{sw_stat1:02x}',
+        'jack': jack_names.get(jack_stat & 0x0f, f'0x{jack_stat:02x}'),
+    }
+
+
+def read_et7480(bus):
+    devid = bus.read(ET7480_ADDR, ET_REG_DEVID, 1)[0]
+    sw_en = bus.read(ET7480_ADDR, ET_REG_SW_EN, 1)[0]
+    sw_sel = bus.read(ET7480_ADDR, ET_REG_SW_SEL, 1)[0]
+    sw_stat0 = bus.read(ET7480_ADDR, ET_REG_SW_STAT0, 1)[0]
+    sw_stat1 = bus.read(ET7480_ADDR, ET_REG_SW_STAT1, 1)[0]
+    jack_stat = bus.read(ET7480_ADDR, ET_REG_JACK_STAT, 1)[0]
+    return decode_et7480(devid, sw_en, sw_sel, sw_stat0, sw_stat1, jack_stat)
+
+
+def set_et7480_mode(bus, target, tcpc_state=None, force=False):
+    """Switch ET7480 between 'usb', 'audio', or 'auto' (driven by TCPC Ra/Ra audio accessory)."""
+    info = read_et7480(bus)
+    if target == 'auto':
+        if tcpc_state and tcpc_state.get('accessory') == 'analog_audio' and not tcpc_state.get('vbus_present'):
+            target = 'audio'
+        else:
+            target = 'usb'
+
+    if target == 'audio':
+        if not force and tcpc_state and tcpc_state.get('vbus_present') and tcpc_state.get('accessory') != 'analog_audio':
+            raise ValueError('refusing to switch away from USB while VBUS is active (pass --force to override)')
+        # Route DP/DN to L/R audio, enable SBU1/SBU2, trigger auto CTIA/OMTP detection
+        bus.write(ET7480_ADDR, ET_REG_SW_SEL, [0x00])
+        bus.write(ET7480_ADDR, ET_REG_SW_EN, [0x9f])
+        bus.write(ET7480_ADDR, ET_REG_FUNC_EN, [0x01])
+        return read_et7480(bus)
+    if target == 'usb':
+        bus.write(ET7480_ADDR, ET_REG_SW_SEL, [0x18])
+        bus.write(ET7480_ADDR, ET_REG_SW_EN, [0x98])
+        return read_et7480(bus)
+    raise ValueError(f'unknown headset mode {target!r}')
+
+
+def collect_status():
+    result = {}
+    i2c5 = I2CBus(I2C5_BUS)
+    try:
+        result['tcpc'] = read_mt6375_tcpc(i2c5)
+        result['adc'] = read_mt6375_adc(i2c5)
+    finally:
+        i2c5.close()
+    try:
+        i2c11 = I2CBus(I2C11_BUS)
+        try:
+            result['charge_pump'] = read_sc8541(i2c11)
+        finally:
+            i2c11.close()
+    except OSError as exc:
+        result['charge_pump'] = {'error': str(exc)}
+    try:
+        i2c6 = I2CBus(I2C6_BUS)
+        try:
+            result['headset_switch'] = read_et7480(i2c6)
+        finally:
+            i2c6.close()
+    except OSError as exc:
+        result['headset_switch'] = {'error': str(exc)}
+    return result
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest='cmd', required=True)
+    sub.add_parser('status', help='print TCPC, ADC, SC8541, and ET7480 status as JSON')
+    sub.add_parser('init-lowpower', help='apply MT6375 TCPC wake and low-power settings')
+    pd_p = sub.add_parser('pd-negotiate', help='probe and negotiate a safe USB-PD Fixed PDO')
+    pd_p.add_argument('--max-mv', type=int, default=SAFE_MAX_PD_MV)
+    pd_p.add_argument('--max-ma', type=int, default=SAFE_MAX_PD_MA)
+    hs_p = sub.add_parser('headset', help='inspect or switch ET7480 Type-C audio mux')
+    hs_p.add_argument('mode', choices=('status', 'usb', 'audio', 'auto'))
+    hs_p.add_argument('--force', action='store_true')
+
+    args = parser.parse_args(argv)
+    if args.cmd == 'status':
+        print(json.dumps(collect_status(), sort_keys=True))
+        return 0
+    if args.cmd == 'init-lowpower':
+        bus = I2CBus(I2C5_BUS)
+        try:
+            print(json.dumps(init_tcpc_lowpower(bus), sort_keys=True))
+        finally:
+            bus.close()
+        return 0
+    if args.cmd == 'pd-negotiate':
+        bus = I2CBus(I2C5_BUS)
+        try:
+            print(json.dumps(negotiate_pd_sink(bus, max_mv=args.max_mv, max_ma=args.max_ma), sort_keys=True))
+        finally:
+            bus.close()
+        return 0
+    if args.cmd == 'headset':
+        i2c6 = I2CBus(I2C6_BUS)
+        try:
+            if args.mode == 'status':
+                print(json.dumps(read_et7480(i2c6), sort_keys=True))
+                return 0
+            tcpc = None
+            try:
+                i2c5 = I2CBus(I2C5_BUS)
+                try:
+                    tcpc = read_mt6375_tcpc(i2c5)
+                finally:
+                    i2c5.close()
+            except OSError:
+                pass
+            print(json.dumps(set_et7480_mode(i2c6, args.mode, tcpc_state=tcpc, force=args.force), sort_keys=True))
+            return 0
+        finally:
+            i2c6.close()
+    return 2
+
+
+if __name__ == '__main__':
+    sys.exit(main())

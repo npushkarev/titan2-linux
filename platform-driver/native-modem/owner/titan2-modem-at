@@ -1,0 +1,78 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""A short AT session for the modem's bring-up. Sends only what is allowlisted here. It shows a value only for an
+allowlisted kind of answer, with long numbers, addresses and cell locations cut out. Any other line shows at most
+its prefix. No command that returns or changes IMEI, IMSI, ICCID, EID or the phone number can be sent."""
+import fcntl, os, re, select, sys, time
+ALLOWED = {'AT', 'ATE0', 'AT+CMEE=1', 'AT+CFUN?', 'AT+CFUN=1', 'AT+CFUN=4', 'AT+EFUN?', 'AT+EFUN=1', 'AT+EFUN=2', 'AT+EFUN=3',
+           'AT+CPIN?', 'AT+ESIMS?', 'AT+ESIMMAP?', 'AT+ESIMMAP=1', 'AT+ESIMMAP=2', 'AT+CREG?', 'AT+CGREG?', 'AT+CEREG?',
+           'AT+C5GREG?', 'AT+COPS?', 'AT+CSQ', 'AT+ECSQ', 'AT+CGATT?', 'AT+ERAT?', 'AT+CLCC', 'AT+CGDCONT?', 'AT+CGACT?',
+           'AT+EDALLOW?', 'AT+EDALLOW=1'}
+SHOWN = ('+CPIN', '+CFUN', '+EFUN', '+ESIMS', '+ESIMMAP', '+EUSIM', '+CREG', '+CGREG', '+CEREG', '+C5GREG', '+COPS', '+CSQ',
+         '+ECSQ', '+CME ERROR', '+CMS ERROR', '+CGATT', '+ERAT', '+CGDCONT', '+CGACT', '+EDALLOW', '+EIND', '+CIEV', '+EMSR', '+ESIMIND')
+LOCATION = ('+CREG', '+CGREG', '+CEREG', '+C5GREG')
+WORDS = ('OK', 'ERROR', 'RING', 'BUSY', 'NO CARRIER', 'NO ANSWER', 'NO DIALTONE', 'CONNECT')
+FINAL = re.compile(rb'^(OK|ERROR|\+CM[ES] ERROR:.*|NO CARRIER)$')
+
+
+def mask(text):
+    text = re.sub(r'"[0-9A-Fa-f.:]*[.:][0-9A-Fa-f.:]*"', '"<address>"', text)
+    return re.sub(r'[0-9A-Fa-f]{10,}', '<masked>', text)
+
+
+def printable(line):
+    """What may be shown of one line from the modem, or nothing. An SMS body or PDU has no prefix to show."""
+    text = line.decode('ascii', 'replace').strip()
+    if not text:
+        return None
+    if text in WORDS:
+        return text
+    prefix, colon, value = text.partition(':')
+    if colon and prefix in SHOWN:
+        fields = value.split(',')
+        if prefix in LOCATION:
+            value = ','.join(fields[:2])
+        elif prefix == '+CGDCONT':
+            value = ','.join(fields[:3])
+        return mask(prefix + ':' + value)
+    if colon and re.fullmatch(r'\+[A-Z0-9 ]{1,16}', prefix):
+        return prefix + ': <dropped>'
+    return '<line dropped>'
+
+
+def drain(fd, seconds, until=None):
+    end = time.monotonic() + seconds
+    buf = b''
+    while time.monotonic() < end:
+        ready, _, _ = select.select([fd], [], [], 0.2)
+        if ready:
+            buf += os.read(fd, 4096)
+            while b'\n' in buf or b'\r' in buf:
+                line, buf = re.split(rb'[\r\n]', buf, maxsplit=1)
+                shown = printable(line)
+                if shown:
+                    print('   ' + shown, flush=True)
+                    if until and until.match(line.strip()):
+                        return
+
+
+def main():
+    lock = os.open('/run/titan2-modem/at.lock', os.O_RDWR | os.O_CREAT, 0o600)
+    fcntl.flock(lock, fcntl.LOCK_EX)        # every user of this port takes this lock: two readers would take each other's answers
+    fd = os.open('/dev/ttyC0', os.O_RDWR | os.O_NONBLOCK)
+    for item in sys.argv[1:]:
+        if item.startswith('wait'):
+            print('wait ' + item[4:], flush=True)
+            drain(fd, float(item[4:]))
+            continue
+        if item not in ALLOWED:
+            print('refused ' + item)
+            continue
+        print(item, flush=True)
+        os.write(fd, item.encode() + b'\r')
+        drain(fd, 30 if item.startswith('AT+CFUN=') or item.startswith('AT+EFUN=') else 8, FINAL)
+    os.close(fd)
+
+
+if __name__ == '__main__':
+    main()

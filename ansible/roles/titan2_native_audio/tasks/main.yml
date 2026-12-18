@@ -1,0 +1,152 @@
+---
+- name: Refuse any other device
+  ansible.builtin.assert:
+    that:
+      - native_expected_serial is match('^TITAN2[0-9A-Za-z]+$')
+      - native_identity_command is string
+  tags: [always]
+- name: Check device identity
+  ansible.builtin.raw: "{{ native_identity_command }}"
+  register: native_audio_identity
+  changed_when: false
+  failed_when: >-
+    native_audio_identity.rc != 0 or
+    'NATIVE_RAM_SSH_IDENTITY_OK' not in native_audio_identity.stdout
+  tags: [always]
+- name: Read the boot target of this kernel
+  ansible.builtin.raw: >-
+    t=$(tr '\0' '\n' < /proc/1/cmdline | sed -n 's/^--unit=//p');
+    echo "${t:-titan2-native.target}"
+  register: native_audio_target
+  changed_when: false
+  failed_when: native_audio_target.stdout | trim is not match('^(native-r[0-9]+|titan2-native)\.target$')
+- name: Check the modules on the build host
+  delegate_to: localhost
+  ansible.builtin.stat:
+    path: "{{ native_audio_dir }}/audio-modules-{{ native_expected_release }}.tar.gz"
+    checksum_algorithm: sha256
+  register: native_audio_archive
+  failed_when: not native_audio_archive.stat.exists or native_audio_archive.stat.checksum != native_audio_modules_sha256
+- name: Check the speaker amp's parameter file on the build host
+  delegate_to: localhost
+  ansible.builtin.stat:
+    path: "{{ native_audio_dir }}/frsm-spk1.bin"
+    checksum_algorithm: sha256
+  register: native_audio_amp_parameters
+  failed_when: >-
+    not native_audio_amp_parameters.stat.exists or
+    native_audio_amp_parameters.stat.checksum != native_audio_amp_parameters_sha256
+- name: Check the mixer program, from native-apt.yml
+  ansible.builtin.raw: dpkg-query -W alsa-utils
+  changed_when: false
+- name: Create the directories
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    state: directory
+    mode: "{{ item.mode }}"
+  loop:
+    - { path: /usr/local/libexec/titan2-native, mode: '0755' }
+    - { path: /var/lib/titan2-audio, mode: '0700' }
+    - { path: /lib/firmware, mode: '0755' }
+    - { path: "{{ native_kernel_root }}/work/titan2-audio", mode: '0700' }
+    - { path: "/etc/systemd/system/{{ native_audio_target.stdout | trim }}.wants", mode: '0755' }
+    - { path: /etc/systemd/system/titan2-native.target.wants, mode: '0755' }
+- name: Install the programs
+  ansible.builtin.copy:
+    src: "{{ item.src }}"
+    dest: /usr/local/libexec/titan2-native/{{ item.dest }}
+    mode: '0700'
+  loop:
+    - { src: audio-load, dest: audio-load }
+    - { src: "{{ native_repo_root }}/platform-driver/native-audio/owner/titan2-modem-audio", dest: titan2-modem-audio }
+  loop_control:
+    label: "{{ item.dest }}"
+  tags: [modem-audio]
+- name: Create the sound server's configuration directories
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    mode: '0755'
+  loop:
+    - /etc/pipewire/pipewire.conf.d
+    - /etc/wireplumber/main.lua.d
+- name: Install the speaker and microphone as PipeWire nodes
+  ansible.builtin.copy:
+    src: "{{ item }}"
+    dest: /etc/pipewire/pipewire.conf.d/{{ item }}
+    mode: '0644'
+  loop:
+    - 60-titan2-speaker.conf
+    - 61-titan2-mic.conf
+- name: Keep WirePlumber from making devices out of the card's raw PCMs
+  ansible.builtin.copy:
+    src: 51-titan2-no-monitors.lua
+    dest: /etc/wireplumber/main.lua.d/51-titan2-no-monitors.lua
+    mode: '0644'
+- name: Look for the desktop user and the audio group
+  ansible.builtin.raw: getent passwd t2-lomiri >/dev/null && getent group audio >/dev/null && echo FOUND || echo MISSING
+  register: native_audio_session_user
+  changed_when: false
+- name: Let the desktop session open the sound card
+  ansible.builtin.user:
+    name: t2-lomiri
+    groups: audio
+    append: true
+  when: "'FOUND' in native_audio_session_user.stdout"
+- name: Say if the desktop user or the audio group is missing
+  ansible.builtin.debug:
+    msg: t2-lomiri or the audio group does not exist yet, so apps get no sound until they do. Run this role again after the desktop role.
+  when: "'FOUND' not in native_audio_session_user.stdout"
+- name: Install the speaker amp's parameter file
+  ansible.builtin.copy:
+    src: "{{ native_audio_dir }}/frsm-spk1.bin"
+    dest: /lib/firmware/frsm-spk1.bin
+    mode: '0644'
+- name: Unpack the modules
+  ansible.builtin.unarchive:
+    src: "{{ native_audio_dir }}/audio-modules-{{ native_expected_release }}.tar.gz"
+    dest: "{{ native_kernel_root }}/work/titan2-audio"
+- name: Install the units
+  ansible.builtin.copy:
+    src: "{{ item }}"
+    dest: /etc/systemd/system/{{ item }}
+    mode: '0644'
+  loop:
+    - titan2-audio.service
+    - titan2-modem-audio.service
+- name: Start the units with the boot targets
+  ansible.builtin.file:
+    src: /etc/systemd/system/{{ item.1 }}
+    dest: /etc/systemd/system/{{ item.0 }}.wants/{{ item.1 }}
+    state: link
+  loop: "{{ [native_audio_target.stdout | trim, 'titan2-native.target'] | unique | product(['titan2-audio.service', 'titan2-modem-audio.service']) | list }}"
+  loop_control:
+    label: "{{ item.1 }}"
+- name: Reload systemd
+  ansible.builtin.raw: systemctl daemon-reload
+  changed_when: true
+- name: Refresh modem audio service and user PipeWire session if active
+  ansible.builtin.raw: |
+    set -eu
+    if systemctl is-active -q titan2-modem-audio.service; then
+      systemctl restart titan2-modem-audio.service
+    fi
+    if uid=$(id -u t2-lomiri 2>/dev/null) && [ -d "/run/user/$uid" ]; then
+      runuser -u t2-lomiri -- env XDG_RUNTIME_DIR="/run/user/$uid" \
+        systemctl --user restart pipewire.service pipewire-pulse.service wireplumber.service || true
+      sleep 1
+      # Avoid silent 0.00 default volume on the speaker sink.
+      vol=$(runuser -u t2-lomiri -- env XDG_RUNTIME_DIR="/run/user/$uid" \
+        wpctl get-volume @DEFAULT_AUDIO_SINK@ 2>/dev/null || true)
+      if echo "$vol" | grep -q '0\.00'; then
+        runuser -u t2-lomiri -- env XDG_RUNTIME_DIR="/run/user/$uid" \
+          wpctl set-mute @DEFAULT_AUDIO_SINK@ 0 || true
+        runuser -u t2-lomiri -- env XDG_RUNTIME_DIR="/run/user/$uid" \
+          wpctl set-volume @DEFAULT_AUDIO_SINK@ 0.70 || true
+      fi
+    fi
+  changed_when: true
+  tags: [modem-audio]
+- name: Say when it takes effect
+  ansible.builtin.debug:
+    msg: Sound starts with the next boot. Modules already loaded by hand stay as they are. The sound server needs a restart of the desktop session, and a new group needs a new login, to see the speaker.

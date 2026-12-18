@@ -1,0 +1,21 @@
+#!/bin/bash
+# Loads the modem's modules for the running kernel. A modem start that hangs or panics the phone must
+# not do so on every later boot: the owner clears this mark once the modem has run for a while, and a
+# mark left over from the last boot keeps the modem off once, so the phone stays usable for a look.
+set -u
+modules=/var/lib/titan2-native-dev/$(uname -r)/work/titan2-modem
+if [ -e /var/lib/titan2-modem/start-pending ]; then
+	rm -f /var/lib/titan2-modem/start-pending
+	sync
+	echo "The last modem start did not settle, so the modem stays off on this boot." >&2
+	exit 1
+fi
+: > /var/lib/titan2-modem/start-pending
+sync
+for module in ccci_util_lib ccci_auxadc ccmni ccci_md_all ccci_ccif ccci_dpmaif; do
+	[ -e "/sys/module/$module" ] && continue
+	insmod "$modules/$module.ko" || {
+		echo "could not load $module" >&2
+		exit 1
+	}
+done

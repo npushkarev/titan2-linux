@@ -1,0 +1,31 @@
+# BlueZ for the Titan 2's controller. The packaged bluetooth.service stays masked (Codex's hold); this one has no default
+# dependencies, like the other units of the small native boot, and the packaged unit's protections.
+[Unit]
+Description=BlueZ for the Titan 2
+Documentation=man:bluetoothd(8)
+DefaultDependencies=no
+Conflicts=shutdown.target
+Before=shutdown.target
+After=dbus.service titan2-native-bluetooth.service
+ConditionPathIsDirectory=/sys/class/bluetooth
+
+[Service]
+Type=dbus
+BusName=org.bluez
+ExecStart=/usr/libexec/bluetooth/bluetoothd --noplugin=sap
+NotifyAccess=main
+Restart=on-failure
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_BIND_SERVICE
+LimitNPROC=1
+ProtectHome=true
+ProtectSystem=strict
+PrivateTmp=true
+ProtectKernelTunables=true
+ProtectControlGroups=true
+StateDirectory=bluetooth
+StateDirectoryMode=0700
+ConfigurationDirectory=bluetooth
+ConfigurationDirectoryMode=0555
+MemoryDenyWriteExecute=true
+NoNewPrivileges=true
+RestrictRealtime=true

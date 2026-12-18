@@ -1,0 +1,17 @@
+[Unit]
+Description=Wi-Fi and Bluetooth modules, and Wi-Fi switched on
+DefaultDependencies=no
+Conflicts=shutdown.target
+Before=shutdown.target
+# After NetworkManager, so that at shutdown Wi-Fi is switched off while NetworkManager still runs, and after the
+# session has been started, so that nothing here competes with the screen coming up.
+After=titan2-native-bringup.service titan2-modem.service titan2-native-networkmanager.service titan2-native-lomiri.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+TimeoutStartSec=240
+TimeoutStopSec=30
+ExecStart=/usr/local/libexec/titan2-native/connectivity-load
+# A reboot keeps CONN powered; switching Wi-Fi off lets conninfra power it down for the next boot.
+ExecStop=/usr/local/libexec/titan2-native/connectivity-stop

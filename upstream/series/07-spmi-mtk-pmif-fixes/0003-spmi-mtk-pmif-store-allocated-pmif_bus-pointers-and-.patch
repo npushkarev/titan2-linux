@@ -1,0 +1,139 @@
+From 20ac2540d0ac05da9cf8772c23d66940b858ccb7 Mon Sep 17 00:00:00 2001
+From: Nikita Pushkarev <nikita79194106849@gmail.com>
+Date: Fri, 18 Dec 2026 09:56:42 +0300
+Subject: [PATCH 3/3] spmi: mtk-pmif: store allocated pmif_bus pointers and fix
+ cleanup
+
+mtk_spmi_probe() passes &arb->bus[cur_bus] to mtk_spmi_bus_probe(), but
+mtk_spmi_bus_probe() immediately overwrites its local pbus parameter with
+spmi_controller_get_drvdata(ctrl). As a result, arb->bus[] remains
+zero-initialized with ctrl == NULL, turning mtk_spmi_remove() into a
+no-op that leaks every SPMI controller, IRQ domain, chained IRQ handler,
+and enabled clock.
+
+In addition, multi-bus probe neither bounds cur_bus against
+PMIF_MAX_BUSES nor unwinds already-registered buses when a later bus
+fails to probe, and remove tore down the IRQ domain before removing the
+SPMI controller's child devices.
+
+Store pointers to the allocated pmif_bus structures in arb->bus[], guard
+cur_bus < PMIF_MAX_BUSES, and share mtk_spmi_remove_buses() (detaching
+the chained parent IRQ first, then removing the SPMI controller, then
+removing the IRQ domain and clocks) between mtk_spmi_probe() error
+unwind and mtk_spmi_remove().
+
+Fixes: 078117963b2c ("spmi: mtk-pmif: Add multi-bus support for SPMI 2.0")
+Signed-off-by: Nikita Pushkarev <nikita79194106849@gmail.com>
+---
+ drivers/spmi/spmi-mtk-pmif.c | 51 +++++++++++++++++++++++++-----------
+ 1 file changed, 36 insertions(+), 15 deletions(-)
+
+diff --git a/drivers/spmi/spmi-mtk-pmif.c b/drivers/spmi/spmi-mtk-pmif.c
+index 70c004a..2ff342a 100644
+--- a/drivers/spmi/spmi-mtk-pmif.c
++++ b/drivers/spmi/spmi-mtk-pmif.c
+@@ -69,7 +69,7 @@ struct pmif_bus {
+ };
+ 
+ struct pmif {
+-	struct pmif_bus bus[PMIF_MAX_BUSES];
++	struct pmif_bus *bus[PMIF_MAX_BUSES];
+ 	struct ch_reg	chan;
+ 	const struct pmif_data *data;
+ };
+@@ -685,9 +685,10 @@ static void mtk_spmi_irq_remove(struct pmif_bus *pbus)
+ static int mtk_spmi_bus_probe(struct platform_device *pdev,
+ 			      struct device_node *node,
+ 			      const struct pmif_data *pdata,
+-			      struct pmif_bus *pbus)
++			      struct pmif_bus **bus)
+ {
+ 	struct spmi_controller *ctrl;
++	struct pmif_bus *pbus;
+ 	int err, idx, bus_id, i;
+ 
+ 	if (pdata->num_spmi_buses > 1)
+@@ -758,6 +759,7 @@ static int mtk_spmi_bus_probe(struct platform_device *pdev,
+ 	if (pbus->dom)
+ 		irq_set_chained_handler_and_data(pbus->irq, mtk_spmi_handle_chained_irq, pbus);
+ 
++	*bus = pbus;
+ 	return 0;
+ 
+ err_remove_irq:
+@@ -769,6 +771,27 @@ static int mtk_spmi_bus_probe(struct platform_device *pdev,
+ 	return err;
+ }
+ 
++static void mtk_spmi_remove_buses(struct pmif *arb)
++{
++	int i;
++
++	for (i = PMIF_MAX_BUSES - 1; i >= 0; i--) {
++		struct pmif_bus *pbus = arb->bus[i];
++
++		if (!pbus)
++			continue;
++
++		if (pbus->dom)
++			irq_set_chained_handler_and_data(pbus->irq, NULL, NULL);
++		spmi_controller_remove(pbus->ctrl);
++		if (pbus->dom)
++			irq_domain_remove(pbus->dom);
++		clk_bulk_disable_unprepare(pbus->nclks, pbus->clks);
++		clk_bulk_put(pbus->nclks, pbus->clks);
++		arb->bus[i] = NULL;
++	}
++}
++
+ static int mtk_spmi_probe(struct platform_device *pdev)
+ {
+ 	struct device_node *node = pdev->dev.of_node;
+@@ -805,33 +828,31 @@ static int mtk_spmi_probe(struct platform_device *pdev)
+ 			if (!of_node_name_eq(child, "spmi"))
+ 				continue;
+ 
++			if (cur_bus >= PMIF_MAX_BUSES) {
++				ret = -EINVAL;
++				goto err_remove_buses;
++			}
++
+ 			ret = mtk_spmi_bus_probe(pdev, child, arb->data,
+ 						 &arb->bus[cur_bus]);
+ 			if (ret)
+-				return ret;
++				goto err_remove_buses;
+ 			cur_bus++;
+ 		}
+ 	}
+ 
+ 	return 0;
++
++err_remove_buses:
++	mtk_spmi_remove_buses(arb);
++	return ret;
+ }
+ 
+ static void mtk_spmi_remove(struct platform_device *pdev)
+ {
+ 	struct pmif *arb = platform_get_drvdata(pdev);
+-	int i;
+-
+-	for (i = 0; i < PMIF_MAX_BUSES; i++) {
+-		struct pmif_bus *pbus = &arb->bus[i];
+ 
+-		if (!pbus->ctrl)
+-			continue;
+-
+-		mtk_spmi_irq_remove(pbus);
+-		spmi_controller_remove(pbus->ctrl);
+-		clk_bulk_disable_unprepare(pbus->nclks, pbus->clks);
+-		clk_bulk_put(pbus->nclks, pbus->clks);
+-	}
++	mtk_spmi_remove_buses(arb);
+ }
+ 
+ static const struct of_device_id mtk_spmi_match_table[] = {
+-- 
+2.53.0
+

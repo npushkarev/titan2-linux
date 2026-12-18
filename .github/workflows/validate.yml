@@ -1,0 +1,47 @@
+name: Validate
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  audit-and-python:
+    name: Audit, Python & Upstream Checks
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run repository privacy/link/syntax audit
+        run: make audit
+      - name: Run Python unit tests
+        run: make py-tests
+      - name: Audit mainline upstream patch series
+        run: make upstream-check
+
+  c-sanitizers:
+    name: C Driver Core Tests (ASan + UBSan)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build & sanitizer tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc libc6-dev make
+      - name: Run all C driver ASan/UBSan test suites
+        run: make c-tests
+
+  ansible-syntax:
+    name: Ansible Playbook Syntax
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install ansible-core
+        run: python3 -m pip install --break-system-packages --no-cache-dir --disable-pip-version-check 'ansible-core==2.21.0'
+      - name: Syntax-check all native playbooks
+        run: |
+          chmod go-w ansible
+          make syntax

@@ -1,0 +1,177 @@
+---
+- name: Refuse any other device
+  ansible.builtin.assert:
+    that:
+      - native_expected_serial is match('^TITAN2[0-9A-Za-z]+$')
+      - native_identity_command is string
+  tags: [always]
+- name: Check device identity
+  ansible.builtin.raw: "{{ native_identity_command }}"
+  register: native_modem_identity
+  changed_when: false
+  failed_when: >-
+    native_modem_identity.rc != 0 or
+    'NATIVE_RAM_SSH_IDENTITY_OK' not in native_modem_identity.stdout
+  tags: [always]
+- name: Read the boot target of this kernel
+  ansible.builtin.raw: >-
+    t=$(tr '\0' '\n' < /proc/1/cmdline | sed -n 's/^--unit=//p');
+    echo "${t:-titan2-native.target}"
+  register: native_modem_target
+  changed_when: false
+  failed_when: native_modem_target.stdout | trim is not match('^(native-r[0-9]+|titan2-native)\.target$')
+- name: Check the modem files on the build host
+  delegate_to: localhost
+  ansible.builtin.stat:
+    path: "{{ native_modem_dir }}/{{ item.file }}"
+    checksum_algorithm: sha256
+  register: native_modem_files
+  failed_when: not native_modem_files.stat.exists or native_modem_files.stat.checksum != item.sha256
+  loop:
+    - { file: "modem-modules-{{ native_expected_release }}.tar.gz", sha256: "{{ native_modem_modules_sha256 }}" }
+    - { file: vendor-etc-md.tar.gz, sha256: "{{ native_modem_vendor_sha256 }}" }
+  loop_control:
+    label: "{{ item.file }}"
+- name: Create the directories
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    state: directory
+    mode: "{{ item.mode }}"
+  loop:
+    - { path: /usr/local/libexec/titan2-native, mode: '0755' }
+    - { path: /var/lib/titan2-modem, mode: '0700' }
+    - { path: /var/lib/titan2-modem/vendor-etc-md, mode: '0700' }
+    - { path: "{{ native_kernel_root }}/work/titan2-modem", mode: '0700' }
+    - { path: "/etc/systemd/system/{{ native_modem_target.stdout | trim }}.wants", mode: '0755' }
+    - { path: /etc/systemd/system/titan2-native.target.wants, mode: '0755' }
+- name: Install the programs
+  ansible.builtin.copy:
+    src: "{{ item.src }}"
+    dest: /usr/local/libexec/titan2-native/{{ item.dest }}
+    mode: '0700'
+  loop:
+    - { src: modem-load, dest: modem-load }
+    - { src: modem-recovery, dest: modem-recovery }
+    - { src: "{{ native_repo_root }}/platform-driver/native-modem/owner/titan2-modem-owner", dest: titan2-modem-owner }
+    - { src: "{{ native_repo_root }}/platform-driver/native-modem/owner/titan2-modem-at", dest: titan2-modem-at }
+    - { src: "{{ native_repo_root }}/platform-driver/native-modem/owner/titan2-modem-data", dest: titan2-modem-data }
+    - { src: "{{ native_repo_root }}/platform-driver/native-modem/owner/titan2-modem-ofono", dest: titan2-modem-ofono }
+    - { src: "{{ native_repo_root }}/platform-driver/native-modem/owner/titan2-modem-phone", dest: titan2-modem-phone }
+  loop_control:
+    label: "{{ item.dest }}"
+  register: native_modem_programs
+  tags: [modem-owner]
+- name: Restart the stateless oFono status bridge when updated
+  when: >-
+    native_modem_programs.results | selectattr('item.dest', 'equalto', 'titan2-modem-ofono') |
+    selectattr('changed', 'equalto', true) | list | length > 0
+  ansible.builtin.raw: |
+    set -eu
+    if systemctl is-active --quiet titan2-modem-ofono.service; then
+      systemctl restart titan2-modem-ofono.service
+      systemctl is-active titan2-modem-ofono.service
+    fi
+  changed_when: true
+  tags: [modem-owner]
+- name: Restart idle modem phone/data services when updated
+  when: >-
+    native_modem_programs.results | selectattr('item.dest', 'in', ['titan2-modem-phone', 'titan2-modem-data']) |
+    selectattr('changed', 'equalto', true) | list | length > 0
+  ansible.builtin.raw: |
+    set -eu
+    for svc in titan2-modem-phone.service titan2-modem-data.service; do
+      if systemctl is-active --quiet "$svc"; then
+        systemctl restart "$svc"
+        systemctl is-active "$svc"
+      fi
+    done
+  changed_when: true
+  tags: [modem-owner]
+# Before the unit can start: the first file service run reads these partitions.
+- name: Keep a recovery copy of the modem's partitions on the phone
+  ansible.builtin.raw: /usr/local/libexec/titan2-native/modem-recovery
+  register: native_modem_recovery
+  changed_when: "'matches the partition' in native_modem_recovery.stdout"
+- name: Unpack the modules
+  ansible.builtin.unarchive:
+    src: "{{ native_modem_dir }}/modem-modules-{{ native_expected_release }}.tar.gz"
+    dest: "{{ native_kernel_root }}/work/titan2-modem"
+- name: Unpack the stock files for the modem's R drive
+  ansible.builtin.unarchive:
+    src: "{{ native_modem_dir }}/vendor-etc-md.tar.gz"
+    dest: /var/lib/titan2-modem/vendor-etc-md
+- name: Install the units
+  ansible.builtin.copy:
+    src: "{{ item }}"
+    dest: /etc/systemd/system/{{ item }}
+    mode: '0644'
+  loop:
+    - titan2-modem.service
+    - titan2-modem-data.service
+    - titan2-modem-ofono.service
+    - titan2-modem-phone.service
+- name: Keep the kernel log for root
+  ansible.builtin.copy:
+    src: 60-titan2-modem.conf
+    dest: /etc/sysctl.d/60-titan2-modem.conf
+    mode: '0644'
+- name: Let the desktop session reach the modem service on the system bus
+  ansible.builtin.copy:
+    src: titan2-modem-ofono.conf
+    dest: /etc/dbus-1/system.d/titan2-modem-ofono.conf
+    mode: '0644'
+- name: Let the desktop session reach the phone service on the system bus
+  ansible.builtin.copy:
+    src: titan2-modem-phone.conf
+    dest: /etc/dbus-1/system.d/titan2-modem-phone.conf
+    mode: '0644'
+- name: Check the packages the app needs
+  ansible.builtin.raw: dpkg-query -W python3-pyqt5.qtquick python3-dbus.mainloop.pyqt5
+  changed_when: false
+- name: Create the directories of the session part
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    mode: '0755'
+  loop:
+    - /usr/local/share/titan2-phone
+    - /etc/systemd/user/graphical-session.target.wants
+- name: Install the session part
+  ansible.builtin.copy:
+    src: "{{ native_repo_root }}/platform-driver/native-modem/phone/{{ item.src }}"
+    dest: "{{ item.dest }}"
+    mode: "{{ item.mode }}"
+  loop:
+    - { src: titan2-phone, dest: /usr/local/bin/titan2-phone, mode: '0755' }
+    - { src: titan2-phone-session.service, dest: /etc/systemd/user/titan2-phone-session.service, mode: '0644' }
+    - { src: Main.qml, dest: /usr/local/share/titan2-phone/Main.qml, mode: '0644' }
+    - { src: titan2-phone.desktop, dest: /usr/share/applications/titan2-phone.desktop, mode: '0644' }
+    - { src: titan2-messages.desktop, dest: /usr/share/applications/titan2-messages.desktop, mode: '0644' }
+  loop_control:
+    label: "{{ item.dest }}"
+  tags: [phone-session]
+- name: Restart active desktop phone session helper when requested
+  ansible.builtin.raw: |
+    uid=$(id -u t2-lomiri 2>/dev/null || true)
+    if [ -n "$uid" ] && [ -S "/run/user/$uid/bus" ]; then
+      su -s /bin/sh t2-lomiri -c "XDG_RUNTIME_DIR=/run/user/$uid DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$uid/bus systemctl --user daemon-reload && XDG_RUNTIME_DIR=/run/user/$uid DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$uid/bus systemctl --user try-restart titan2-phone-session.service"
+    fi
+  changed_when: true
+  tags: [never, phone-session]
+- name: Start the session part with the session
+  ansible.builtin.file:
+    src: /etc/systemd/user/titan2-phone-session.service
+    dest: /etc/systemd/user/graphical-session.target.wants/titan2-phone-session.service
+    state: link
+- name: Start the units with the boot targets
+  ansible.builtin.file:
+    src: /etc/systemd/system/{{ item.1 }}
+    dest: /etc/systemd/system/{{ item.0 }}.wants/{{ item.1 }}
+    state: link
+  loop: "{{ [native_modem_target.stdout | trim, 'titan2-native.target'] | unique | product(['titan2-modem.service', 'titan2-modem-data.service', 'titan2-modem-ofono.service', 'titan2-modem-phone.service']) | list }}"
+- name: Reload systemd, the system bus and the kernel settings
+  ansible.builtin.raw: systemctl daemon-reload; systemctl reload dbus; sysctl -q -p /etc/sysctl.d/60-titan2-modem.conf
+  changed_when: true
+- name: Say when it takes effect
+  ansible.builtin.debug:
+    msg: The modem starts with the next boot. A modem already running stays as it is.

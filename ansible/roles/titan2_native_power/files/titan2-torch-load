@@ -1,0 +1,20 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Load and bind the OCP81375 flashlight LED driver on 11e01000.i2c @ 0x63.
+set -eu
+
+rel=$(uname -r)
+ko="/var/lib/titan2-native-dev/${rel}/work/titan2-ocp81375-torch-dev/titan2-ocp81375-torch-dev.ko"
+[ -f "$ko" ] || exit 0
+
+adapter_path=$(ls -d /sys/bus/platform/devices/11e01000.i2c/i2c-* 2>/dev/null | head -n 1 || true)
+[ -n "$adapter_path" ] || exit 0
+adapter=$(basename "$adapter_path")
+bus_num=${adapter#i2c-}
+
+if [ ! -d /sys/module/titan2_ocp81375_torch_dev ]; then
+	insmod "$ko"
+fi
+if [ ! -e "/sys/bus/i2c/devices/${bus_num}-0063" ]; then
+	echo titan2-ocp81375 0x63 > "/sys/bus/i2c/devices/${adapter}/new_device"
+fi

@@ -1,0 +1,6 @@
+#!/bin/sh
+# Containers inherit this group's device list. If containerd cannot join it, it must not start at all:
+# outside the list a default container can make a device node and read the raw disk.
+set -e
+echo $$ > /run/t2-devcg/containers/cgroup.procs
+exec "$@"

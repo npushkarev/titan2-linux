@@ -1,0 +1,11 @@
+[Unit]
+Description=Calls, SMS and USSD for the desktop session
+BindsTo=titan2-modem.service
+After=titan2-modem.service dbus.service
+
+[Service]
+Type=dbus
+BusName=org.titan2.Phone
+ExecStart=/usr/local/libexec/titan2-native/titan2-modem-phone
+Restart=on-failure
+RestartSec=5

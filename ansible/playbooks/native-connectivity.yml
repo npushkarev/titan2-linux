@@ -1,0 +1,17 @@
+---
+# Loads the Wi-Fi and Bluetooth modules up to one stage on the running kernel, to test them with no flash.
+# It never unloads anything: conninfra and the drivers after it cannot be removed, and a reboot is the only way back.
+# No stage here powers the chip: nothing opens /dev/stpbt or writes to /dev/wmtWifi. Nothing touches NVRAM, the
+# boot partitions or the modem.
+#   ansible-playbook -i ~/.config/titan2-native/inventory.json ansible/playbooks/native-connectivity.yml \
+#       -e native_connectivity_stage=base
+- name: Load the Titan 2 connectivity modules
+  hosts: native_ram
+  gather_facts: false
+  become: false
+  any_errors_fatal: true
+  vars:
+    ansible_ssh_retries: 0
+    ansible_ssh_use_tty: false
+  roles:
+    - titan2_native_connectivity

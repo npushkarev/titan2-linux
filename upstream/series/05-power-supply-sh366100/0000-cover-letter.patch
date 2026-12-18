@@ -1,0 +1,29 @@
+From 4386e7c6fb9bcfb8425ecbcdc54c554d27ea9c18 Mon Sep 17 00:00:00 2001
+From: Nikita Pushkarev <nikita79194106849@gmail.com>
+Date: Fri, 18 Dec 2026 09:56:41 +0300
+Subject: [PATCH 0/2] power: supply: add SinoWealth SH366100 fuel gauge driver
+
+This series adds Device Tree bindings and a mainline Linux power_supply
+driver for the SinoWealth SH366100 I2C battery fuel gauge IC, verified
+on Unihertz Titan 2 (MediaTek MT6878) hardware:
+
+1. Device Tree binding schema (sinowealth,sh366100.yaml).
+2. Read-only I2C/SMBus fuel gauge driver (sh366100_battery.c), Kconfig,
+   Makefile, and MAINTAINERS entry.
+
+Nikita Pushkarev (2):
+  dt-bindings: power: supply: add SinoWealth SH366100 fuel gauge
+  power: supply: add SinoWealth SH366100 fuel gauge driver
+
+ .../power/supply/sinowealth,sh366100.yaml     |  47 +++
+ MAINTAINERS                                   |   7 +
+ drivers/power/supply/Kconfig                  |  10 +
+ drivers/power/supply/Makefile                 |   1 +
+ drivers/power/supply/sh366100_battery.c       | 318 ++++++++++++++++++
+ 5 files changed, 383 insertions(+)
+ create mode 100644 Documentation/devicetree/bindings/power/supply/sinowealth,sh366100.yaml
+ create mode 100644 drivers/power/supply/sh366100_battery.c
+
+-- 
+2.53.0
+

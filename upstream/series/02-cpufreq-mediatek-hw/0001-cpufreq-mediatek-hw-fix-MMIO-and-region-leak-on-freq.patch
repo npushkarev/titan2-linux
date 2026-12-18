@@ -1,0 +1,43 @@
+From 436677670d06c0ab5db9dfca93aa56c09c7ca548 Mon Sep 17 00:00:00 2001
+From: Nikita Pushkarev <nikita79194106849@gmail.com>
+Date: Fri, 18 Dec 2026 09:56:39 +0300
+Subject: [PATCH 1/2] cpufreq: mediatek-hw: fix MMIO and region leak on freq
+ table error
+
+In mtk_cpu_resources_init(), if mtk_cpu_create_freq_table() returns an
+error, the function returns directly without unmapping the ioremap()ed
+region or releasing the memory region requested via request_mem_region().
+
+Jump to a new unmap label that calls iounmap() and falls through to
+release_mem_region().
+
+Fixes: d776790a5536 ("cpufreq: mediatek-hw: Fix double devm_remap in hotplug case")
+Signed-off-by: Nikita Pushkarev <nikita79194106849@gmail.com>
+---
+ drivers/cpufreq/mediatek-cpufreq-hw.c | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/cpufreq/mediatek-cpufreq-hw.c b/drivers/cpufreq/mediatek-cpufreq-hw.c
+index ae4500a..2f50140 100644
+--- a/drivers/cpufreq/mediatek-cpufreq-hw.c
++++ b/drivers/cpufreq/mediatek-cpufreq-hw.c
+@@ -278,13 +278,15 @@ static int mtk_cpu_resources_init(struct platform_device *pdev,
+ 	ret = mtk_cpu_create_freq_table(pdev, data);
+ 	if (ret) {
+ 		dev_info(dev, "Domain-%d failed to create freq table\n", index);
+-		return ret;
++		goto unmap;
+ 	}
+ 
+ 	policy->freq_table = data->table;
+ 	policy->driver_data = data;
+ 
+ 	return 0;
++unmap:
++	iounmap(base);
+ release_region:
+ 	release_mem_region(res->start, resource_size(res));
+ 	return ret;
+-- 
+2.53.0
+

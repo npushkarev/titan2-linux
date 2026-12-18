@@ -1,0 +1,9 @@
+[Unit]
+DefaultDependencies=no
+Conflicts=shutdown.target
+Before=shutdown.target
+Description=Save the time for the next Titan 2 boot every 5 minutes
+
+[Timer]
+OnActiveSec=1min
+OnUnitActiveSec=5min

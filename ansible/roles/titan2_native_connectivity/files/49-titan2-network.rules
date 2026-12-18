@@ -1,0 +1,8 @@
+// The Lomiri session on this phone has no seat, so polkit does not see its user as a local
+// active user and NetworkManager answers "Not authorized to control networking" before the
+// password dialog can even appear. Let exactly that user manage the network.
+polkit.addRule(function(action, subject) {
+    if (subject.user == "t2-lomiri" && action.id.indexOf("org.freedesktop.NetworkManager.") == 0) {
+        return polkit.Result.YES;
+    }
+});

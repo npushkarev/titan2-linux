@@ -1,0 +1,401 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""The sound of a phone call. The modem's own DSP does the speech work, with its default parameters. This turns on the
+route between the modem, the audio block and the codec for as long as a call lasts, and tells the modem to start and
+stop speech, as stock's audio HAL does with no SCP in the way.
+
+It is separate from the program that handles the calls, so that a fault here cannot stop anyone dialling. It also keeps
+reading the modem's speech port, which shares a queue with system messages and would stall it if its packets piled up."""
+import ctypes
+import fcntl
+import mmap
+import os
+import select
+import struct
+import subprocess
+import sys
+import time
+
+SPEECH_PORT = '/dev/ccci_aud'
+READY_STATE = '/sys/kernel/ccci/boot'
+RAW_AUDIO = '/dev/ccci_raw_audio'
+HOSTLESS_PLAYBACK = '/dev/snd/pcmC0D33p'
+HOSTLESS_CAPTURE = '/dev/snd/pcmC0D33c'
+ECHO_PLAYBACK = '/dev/snd/pcmC0D35p'
+ECHO_CAPTURE = '/dev/snd/pcmC0D35c'
+# A call uses the speaker while this exists. The phone service makes and removes it, as the app's user cannot write in /run.
+SPEAKER_FLAG = '/run/titan2-audio-speaker'
+CARD = '/proc/asound/card0/id'
+BUS_NAME = 'org.titan2.Phone'
+OBJECT_PATH = '/org/titan2/Phone'
+INTERFACE = 'org.titan2.Phone'
+IOC_SMEM_LEN = 0x80044331
+MAILBOX_MAGIC = 0xffffffff
+CHANNEL = 5
+PAYLOAD_SYNC = 0xa2a2
+PAYLOAD_INFO = 0x19
+SPEECH_ON, SPEECH_OFF = 0x2f20, 0x2f21
+SET_DOWNLINK_GAIN, SET_UPLINK_GAIN = 0x2f00, 0x2f01
+ACK_BIT = 0x8000
+MODEM_ALIVE, MODEM_OFF, CODEC_INFO = 0xafa0, 0xaf78, 0xaf90
+ACK_SECONDS = 0.5
+CALL_WATCHDOG_SECONDS = 5
+IDLE_WATCHDOG_SECONDS = 60
+# Which call states carry sound. A ringing call does not, until someone answers.
+TALKING = ('dialing', 'alerting', 'active', 'held')
+RATE_48K = 3
+SHARE_MEMORY_TYPE = 2
+DOWNLINK_GAIN = -10
+UPLINK_GAIN_DB = 5
+HANDSET_VOLUME = 8                  # 0 dB; index 0 is +8 dB and 18 is -10 dB
+MIC_GAIN = 3                        # 18 dB
+# Stock's audio_device.xml: ADDA_UL_TO_MD1, MD1_TO_ADDA_DL, builtin_Mic_SingleMic, receiver_output.
+ROUTE_ON = (('PCM_1_PB_CH1 ADDA_UL_CH1', '1'), ('PCM_1_PB_CH2 ADDA_UL_CH2', '1'),
+            ('ADDA_DL_CH1 PCM_1_CAP_CH1', '1'), ('ADDA_DL_CH2 PCM_1_CAP_CH1', '1'),
+            ('MISO0_MUX', 'UL1_CH1'), ('MISO1_MUX', 'UL1_CH1'), ('ADC_L_Mux', 'Left Preamplifier'), ('PGA_L_Mux', 'AIN0'),
+            ('PGA1 Volume', str(MIC_GAIN)), ('Handset Volume', str(HANDSET_VOLUME)),
+            ('DAC In Mux', 'Normal Path'), ('RCV Mux', 'Voice Playback'),
+            ('SPK1 FSAMP DAC_Port Switch', '0'))     # media leaves the amp's port open between calls; the earpiece call must not use it
+ROUTE_OFF = (('RCV Mux', 'Open'), ('PGA_L_Mux', 'Open'), ('ADC_L_Mux', 'Idle'),
+             ('ADDA_DL_CH1 PCM_1_CAP_CH1', '0'), ('ADDA_DL_CH2 PCM_1_CAP_CH1', '0'),
+             ('PCM_1_PB_CH1 ADDA_UL_CH1', '0'), ('PCM_1_PB_CH2 ADDA_UL_CH2', '0'))
+# Stock's audio_device.xml: ADDA_UL_TO_MD1, builtin_Mic_SingleMic, I2S1_HD_ON, MD1_TO_I2S1, MD1_ECHO_REF_I2S2_ON. The last
+# two are the VOICE scene of its audio_frsm_params.xml.
+SPEAKER_ROUTE_ON = (('PCM_1_PB_CH1 ADDA_UL_CH1', '1'), ('PCM_1_PB_CH2 ADDA_UL_CH2', '1'),
+                    ('MISO0_MUX', 'UL1_CH1'), ('MISO1_MUX', 'UL1_CH1'), ('ADC_L_Mux', 'Left Preamplifier'), ('PGA_L_Mux', 'AIN0'),
+                    ('PGA1 Volume', str(MIC_GAIN)), ('I2SOUT4_HD_Mux', 'Low_Jitter'),
+                    ('I2SOUT4_CH1 PCM_1_CAP_CH1', '1'), ('I2SOUT4_CH2 PCM_1_CAP_CH1', '1'),
+                    ('PCM_1_PB_CH4 I2SIN4_CH1', '1'), ('PCM_1_PB_CH5 I2SIN4_CH2', '1'),
+                    ('SPK1 FSAMP Scene', 'VOICE'), ('SPK1 FSAMP DAC_Port Switch', '1'))
+SPEAKER_ROUTE_OFF = (('SPK1 FSAMP DAC_Port Switch', '0'), ('PGA_L_Mux', 'Open'), ('ADC_L_Mux', 'Idle'),
+                     ('PCM_1_PB_CH4 I2SIN4_CH1', '0'), ('PCM_1_PB_CH5 I2SIN4_CH2', '0'),
+                     ('I2SOUT4_CH1 PCM_1_CAP_CH1', '0'), ('I2SOUT4_CH2 PCM_1_CAP_CH1', '0'),
+                     ('I2SOUT4_HD_Mux', 'Normal'), ('PCM_1_PB_CH1 ADDA_UL_CH1', '0'), ('PCM_1_PB_CH2 ADDA_UL_CH2', '0'))
+# The route for apps' sound: Playback_1 to the amp's I2S (stock PLAYBACK1_TO_I2S1 + I2S1_HD_ON, MUSIC scene),
+# and main microphone AIN0 -> ADDA_UL -> UL0 (Capture_3, hw:0,15) for PipeWire capture. DAPM powers each path
+# only while its PCM is open, so leaving both routes set costs nothing when idle. A call's route off clears
+# these controls, so it is set again whenever a call ends.
+MEDIA_ROUTE = (('I2SOUT4_CH1 DL0_CH1', '1'), ('I2SOUT4_CH2 DL0_CH2', '1'), ('I2SOUT4_HD_Mux', 'Low_Jitter'),
+               ('SPK1 FSAMP Scene', 'MUSIC'), ('SPK1 FSAMP DAC_Port Switch', '1'),
+               ('UL0_CH1 ADDA_UL_CH1', '1'), ('UL0_CH2 ADDA_UL_CH1', '1'),
+               ('MISO0_MUX', 'UL1_CH1'), ('MISO1_MUX', 'UL1_CH1'),
+               ('ADC_L_Mux', 'Left Preamplifier'), ('PGA_L_Mux', 'AIN0'), ('PGA1 Volume', str(MIC_GAIN)))
+# ALSA's interface, from include/uapi/sound/asound.h.
+PCM_HW_PARAMS, PCM_SW_PARAMS, PCM_PREPARE, PCM_START = 0xc2604111, 0xc0884113, 0x4140, 0x4142
+HW_PARAMS_SIZE, SW_PARAMS_SIZE = 608, 136
+MASK_BYTES, INTERVAL_BYTES = 32, 12
+INTERVALS_AT = 4 + 8 * MASK_BYTES
+ACCESS_RW_INTERLEAVED, FORMAT_S16_LE, SUBFORMAT_STD = 3, 2, 0
+SAMPLE_BITS, FRAME_BITS, CHANNELS, RATE, PERIOD_TIME, PERIOD_SIZE, PERIOD_BYTES, PERIODS, BUFFER_TIME, BUFFER_SIZE, BUFFER_BYTES, TICK_TIME = range(12)
+
+
+def log(text):
+    print(text, flush=True)
+
+
+def mailbox(message, param16=0, param32=0):
+    return struct.pack('<IHHII', MAILBOX_MAGIC, param16 & 0xffff, message, CHANNEL, param32)
+
+
+def payload(message, kind, data):
+    size = len(data)
+    return struct.pack('<IIIHHHHH', 0, size + 6, CHANNEL, size + 6, message, PAYLOAD_SYNC, kind, size) + data
+
+
+def message_id(data):
+    """The id of what the modem sent, from either of its two shapes."""
+    if len(data) >= 16 and struct.unpack_from('<I', data)[0] == MAILBOX_MAGIC:
+        return struct.unpack_from('<H', data, 6)[0]
+    if len(data) >= 16:
+        return struct.unpack_from('<H', data, 14)[0]
+    return None
+
+
+def speech_info(speaker=False):
+    """sph_info_t as stock fills it, but with no SCP and no parameter blob: the modem's defaults. On the speaker the modem
+    also gets stock's external device 3 and microphone delay 22, for its echo cancelling."""
+    info = bytearray(128)
+    info[2] = RATE_48K
+    info[4] = SHARE_MEMORY_TYPE
+    if speaker:
+        struct.pack_into('<H', info, 10, 3)
+        info[16] = 22
+    struct.pack_into('<H', info, 18, 3)
+    struct.pack_into('<12H', info, 28, 0x0, 0xdabd, 0x7918, 0x2a00, 0x8001, 0, 0, 0, 0, 0, 0, 0)
+    info[84] = 1
+    return bytes(info)
+
+
+def hw_params(rate=48000, channels=2, period=1024, periods=2):
+    """snd_pcm_hw_params asking for one exact setup, as tinyalsa does."""
+    data = bytearray(HW_PARAMS_SIZE)
+    struct.pack_into('<I', data, 0, 0)
+    for mask in range(8):
+        data[4 + mask * MASK_BYTES:4 + (mask + 1) * MASK_BYTES] = b'\xff' * MASK_BYTES
+
+    def set_mask(mask, bit):
+        at = 4 + mask * MASK_BYTES
+        data[at:at + MASK_BYTES] = bytes(MASK_BYTES)
+        data[at + bit // 8] = 1 << (bit % 8)
+
+    set_mask(0, ACCESS_RW_INTERLEAVED)
+    set_mask(1, FORMAT_S16_LE)
+    set_mask(2, SUBFORMAT_STD)
+    for interval in range(21):
+        struct.pack_into('<III', data, INTERVALS_AT + interval * INTERVAL_BYTES, 0, 0xffffffff, 0)
+    for interval, value in ((SAMPLE_BITS, 16), (FRAME_BITS, 16 * channels), (CHANNELS, channels), (RATE, rate), (PERIOD_SIZE, period), (PERIODS, periods)):
+        struct.pack_into('<III', data, INTERVALS_AT + interval * INTERVAL_BYTES, value, value, 4)   # integer
+    struct.pack_into('<I', data, INTERVALS_AT + 21 * INTERVAL_BYTES, 0xffffffff)                     # rmask
+    return data
+
+
+def sw_params(boundary, period=1024):
+    """snd_pcm_sw_params with no automatic stop: this stream carries no data at all."""
+    data = bytearray(SW_PARAMS_SIZE)
+    struct.pack_into('<QQQQQQQ', data, 16, period, 0, boundary, boundary, 0, 0, boundary)
+    return data
+
+
+def open_hostless(path):
+    """An open, started stream. The DAPM route stays up as long as it does. No data flows through it: the audio block
+    joins the modem and the codec by itself."""
+    fd = os.open(path, os.O_RDWR | os.O_CLOEXEC)
+    try:
+        fcntl.ioctl(fd, PCM_HW_PARAMS, hw_params())
+        params = sw_params(2048)
+        fcntl.ioctl(fd, PCM_SW_PARAMS, params)
+        boundary = struct.unpack_from('<Q', params, 64)[0]
+        fcntl.ioctl(fd, PCM_SW_PARAMS, sw_params(boundary))
+        fcntl.ioctl(fd, PCM_PREPARE)
+        return fd
+    except OSError:
+        os.close(fd)
+        raise
+
+
+def start(fd):
+    fcntl.ioctl(fd, PCM_START)
+
+
+def set_mixers(controls, run=subprocess.run):
+    lines = ''.join("cset name='%s' '%s'\n" % control for control in controls)
+    done = run(['amixer', '-q', '-c0', '-s'], input=lines, text=True, capture_output=True)
+    if done.returncode:
+        log('a mixer setting failed: %s' % done.stderr.strip()[:120])
+    return done.returncode == 0
+
+
+class SharedMemory:
+    """The speech area shared with the modem, as stock's SpeechShareMem formats it. It is uncached device memory, so every
+    access is one aligned 32-bit word."""
+
+    def __init__(self, path=RAW_AUDIO):
+        fd = os.open(path, os.O_RDWR | os.O_CLOEXEC)
+        try:
+            value = bytearray(4)
+            fcntl.ioctl(fd, IOC_SMEM_LEN, value)
+            self.size = struct.unpack('<I', value)[0]
+            if self.size < 0xd000:
+                raise SystemExit('the speech memory is too small: %#x' % self.size)
+            self.map = mmap.mmap(fd, self.size, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE)
+        finally:
+            os.close(fd)
+
+    def read(self, offset):
+        return ctypes.c_uint32.from_buffer(self.map, offset).value
+
+    def write(self, offset, value):
+        ctypes.c_uint32.from_buffer(self.map, offset).value = value
+
+    def format(self):
+        for offset in range(0, 32, 4):
+            self.write(offset, 0x0a0a0a0a)
+        self.write(0x20, self.read(0x20) | 1)
+        for offset, values in ((0x28, (0x80, 0x3000, 0, 0)), (0x38, (0x3080, 0x2000, 0, 0)), (0x48, (0x5080, 0x7f60, 0, 0))):
+            for index, value in enumerate(values):
+                self.write(offset + 4 * index, value)
+        self.write(0x7c, 0x7c)
+        for offset in range(0xcfe0, 0xd000, 4):
+            self.write(offset, 0x0a0a0a0a)
+
+
+class Speech:
+    """Follows the calls. Everything that touches the system comes in through the arguments, so the tests need none."""
+
+    def __init__(self, write, read_ack, mixers=set_mixers, open_stream=open_hostless, start_stream=start, close=os.close,
+                 speaker_wanted=lambda: os.path.exists(SPEAKER_FLAG)):
+        self.write = write
+        self.read_ack = read_ack
+        self.mixers = mixers
+        self.open_stream = open_stream
+        self.start_stream = start_stream
+        self.close = close
+        self.speaker_wanted = speaker_wanted
+        self.speaker = False
+        self.up = False
+        self.streams = []
+
+    def on_message(self, data):
+        """A message from the modem that nobody is waiting for. These must always get their answers."""
+        message = message_id(data)
+        if message == MODEM_ALIVE:
+            self.write(mailbox(MODEM_ALIVE & ~ACK_BIT))
+        elif message == MODEM_OFF:
+            self.write(mailbox(MODEM_OFF & ~ACK_BIT))
+        elif message == CODEC_INFO:
+            self.write(mailbox(CODEC_INFO & ~ACK_BIT))
+        return message
+
+    def follow(self, states):
+        want = any(state in TALKING for state in states)
+        if want and not self.up:
+            self.turn_on()
+        elif self.up and not want:
+            self.turn_off()
+        elif self.up and self.speaker_wanted() != self.speaker:
+            self.turn_off(media=False)      # the button was pressed: speech off, then speech on with the other route
+            self.turn_on()
+
+    def apply_media(self):
+        if not self.mixers(MEDIA_ROUTE):
+            log('the media route is not whole')
+
+    def turn_on(self):
+        self.up = True
+        self.speaker = self.speaker_wanted()
+        if not self.mixers(SPEAKER_ROUTE_ON if self.speaker else ROUTE_ON):
+            log('the route is not whole')
+        try:
+            if self.speaker:    # the echo reference runs before the modem's stream, as stock's speakerOn does
+                self.streams = [self.open_stream(ECHO_PLAYBACK), self.open_stream(ECHO_CAPTURE)]
+                for fd in self.streams:
+                    self.start_stream(fd)
+            pair = [self.open_stream(HOSTLESS_CAPTURE), self.open_stream(HOSTLESS_PLAYBACK)]
+            self.streams = self.streams + pair
+            for fd in reversed(pair):
+                self.start_stream(fd)
+        except OSError as e:
+            log('the audio path did not open: %s' % e.strerror)
+            self.close_streams()
+            self.mixers(SPEAKER_ROUTE_OFF if self.speaker else ROUTE_OFF)
+            self.apply_media()
+            self.up = False
+            return
+        self.write(payload(SPEECH_ON, PAYLOAD_INFO, speech_info(self.speaker)))
+        if not self.read_ack(SPEECH_ON | ACK_BIT):
+            log('the modem did not confirm speech on')
+        self.write(mailbox(SET_DOWNLINK_GAIN, DOWNLINK_GAIN))
+        self.write(mailbox(SET_UPLINK_GAIN, UPLINK_GAIN_DB * 4))
+        log('speech on')
+
+    def turn_off(self, media=True):
+        self.up = False
+        self.write(mailbox(SPEECH_OFF))
+        if not self.read_ack(SPEECH_OFF | ACK_BIT):
+            log('the modem did not confirm speech off')
+        self.close_streams()
+        self.mixers(SPEAKER_ROUTE_OFF if self.speaker else ROUTE_OFF)
+        if media:       # a switch in the middle of a call keeps the call's own route until the new one is set
+            self.apply_media()
+        log('speech off')
+
+    def close_streams(self):
+        for fd in self.streams:
+            self.close(fd)
+        self.streams = []
+
+
+def modem_ready():
+    try:
+        with open(READY_STATE) as f:
+            return f.read().split()[0] == 'md1:4'
+    except (OSError, IndexError):
+        return False
+
+
+def watchdog_seconds(speech_up):
+    """Poll tightly during an active call; relax to a slow safety check while idle."""
+    return CALL_WATCHDOG_SECONDS if speech_up else IDLE_WATCHDOG_SECONDS
+
+
+def serve():
+    import dbus
+    import dbus.mainloop.glib
+    from gi.repository import GLib
+    dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)
+    bus = dbus.SystemBus()
+    while not (os.path.exists(HOSTLESS_PLAYBACK) and modem_ready()):
+        log('waiting for the sound card and the modem')     # the speech port refuses writes until the modem is up
+        time.sleep(5)
+    port = os.open(SPEECH_PORT, os.O_RDWR | os.O_NONBLOCK | os.O_CLOEXEC)
+    memory = SharedMemory()
+    memory.format()
+
+    def write(data):
+        os.write(port, data)
+
+    def read_ack(wanted):
+        end = time.monotonic() + ACK_SECONDS
+        while time.monotonic() < end:
+            if select.select([port], [], [], 0.05)[0]:
+                if speech.on_message(os.read(port, 0xd80)) == wanted:
+                    return True
+        return False
+
+    speech = Speech(write, read_ack)
+    speech.apply_media()
+    phone = bus.get_object(BUS_NAME, OBJECT_PATH, introspect=False, follow_name_owner_changes=True)
+
+    timer_id = [None]
+    timer_period = [None]
+
+    def schedule_watchdog():
+        want = watchdog_seconds(speech.up)
+        if timer_id[0] is not None and timer_period[0] == want:
+            return
+        if timer_id[0] is not None:
+            GLib.source_remove(timer_id[0])
+        timer_period[0] = want
+        timer_id[0] = GLib.timeout_add_seconds(want, refresh)
+
+    def refresh():
+        try:
+            calls = phone.Calls(dbus_interface=INTERFACE)
+        except dbus.DBusException as e:
+            log('the phone service does not answer: %s' % e.get_dbus_name())
+            calls = []
+        speech.follow([str(call[1]) for call in calls])
+        schedule_watchdog()
+        return True
+
+    def on_owner_change(name, _old_owner, _new_owner):
+        if str(name) == BUS_NAME:
+            refresh()
+
+    def readable(_, condition):
+        if condition & (GLib.IO_HUP | GLib.IO_ERR):
+            log('the speech port closed')
+            loop.quit()
+            return False
+        try:
+            speech.on_message(os.read(port, 0xd80))
+        except BlockingIOError:
+            pass
+        return True
+
+    bus.add_signal_receiver(lambda: refresh() and None, 'Changed', INTERFACE, BUS_NAME, OBJECT_PATH)
+    bus.add_signal_receiver(
+        on_owner_change, 'NameOwnerChanged', 'org.freedesktop.DBus',
+        'org.freedesktop.DBus', '/org/freedesktop/DBus', arg0=BUS_NAME,
+    )
+    GLib.io_add_watch(port, GLib.IO_IN | GLib.IO_HUP | GLib.IO_ERR, readable)
+    write(mailbox(MODEM_ALIVE & ~ACK_BIT))      # the modem said it at start, before this program ran
+    refresh()
+    log('running')
+    loop = GLib.MainLoop()
+    loop.run()
+    return 1
+
+
+if __name__ == '__main__':
+    sys.exit(serve())

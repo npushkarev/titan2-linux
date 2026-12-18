@@ -1,0 +1,8 @@
+---
+native_dev_root: /var/lib/titan2-native-dev
+native_kernel_root: "{{ native_dev_root }}/{{ native_expected_release }}"
+native_sensors_dir: "{{ lookup('env', 'HOME') }}/.cache/titan2-native/sensors"
+native_sensors_skip_build: false
+native_sensors_stage: 2
+native_sensors_keep: true
+native_sensors_install_proxy: true

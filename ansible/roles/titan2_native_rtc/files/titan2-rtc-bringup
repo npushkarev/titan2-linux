@@ -1,0 +1,125 @@
+#!/usr/bin/python3 -I
+"""Bring up and sync the Titan 2 MT6685 hardware RTC (/dev/rtc0)."""
+import calendar
+import fcntl
+import json
+import os
+import struct
+import subprocess
+import sys
+import time
+
+RTC_DEV = '/dev/rtc0'
+RTC_RD_TIME = 0x80247009
+RTC_SET_TIME = 0x4024700A
+MIN_VALID_EPOCH = 1704067200  # 2024-01-01T00:00:00Z
+
+
+def mod_loaded():
+    try:
+        with open('/proc/modules', 'r', encoding='utf-8') as f:
+            return any(line.startswith('titan2_mt6685_rtc_dev ') for line in f)
+    except OSError:
+        return False
+
+
+def ensure_loaded():
+    if not mod_loaded():
+        rel = os.uname().release
+        ko = f'/var/lib/titan2-native-dev/{rel}/work/titan2-mt6685-rtc-dev/titan2-mt6685-rtc-dev.ko'
+        subprocess.run(['insmod', ko], check=True)
+    for _ in range(25):
+        if os.path.exists(RTC_DEV):
+            return
+        time.sleep(0.1)
+    raise RuntimeError(f'{RTC_DEV} did not appear')
+
+
+def read_rtc_epoch():
+    buf = bytearray(36)
+    fd = os.open(RTC_DEV, os.O_RDONLY)
+    try:
+        fcntl.ioctl(fd, RTC_RD_TIME, buf)
+    finally:
+        os.close(fd)
+    sec, mn, hr, mday, mon, yr, _wday, _yday, _isdst = struct.unpack('9i', buf)
+    tm = time.struct_time((yr + 1900, mon + 1, mday, hr, mn, sec, 0, 0, 0))
+    return int(calendar.timegm(tm))
+
+
+def write_rtc_epoch(epoch):
+    tm = time.gmtime(int(epoch))
+    buf = struct.pack(
+        '9i',
+        tm.tm_sec, tm.tm_min, tm.tm_hour,
+        tm.tm_mday, tm.tm_mon - 1, tm.tm_year - 1900,
+        (tm.tm_wday + 1) % 7, tm.tm_yday - 1, 0,
+    )
+    fd = os.open(RTC_DEV, os.O_RDWR)
+    try:
+        fcntl.ioctl(fd, RTC_SET_TIME, buf)
+    finally:
+        os.close(fd)
+
+
+def cmd_status():
+    sys_ep = int(time.time())
+    available = os.path.exists(RTC_DEV)
+    rtc_ep = None
+    err = None
+    if available:
+        try:
+            rtc_ep = read_rtc_epoch()
+        except OSError as exc:
+            err = str(exc)
+    out = {
+        'available': available,
+        'rtc_epoch': rtc_ep,
+        'rtc_utc': time.strftime('%Y-%m-%d %H:%M:%S UTC', time.gmtime(rtc_ep)) if rtc_ep is not None else None,
+        'sys_epoch': sys_ep,
+        'sys_utc': time.strftime('%Y-%m-%d %H:%M:%S UTC', time.gmtime(sys_ep)),
+        'drift_s': (sys_ep - rtc_ep) if rtc_ep is not None else None,
+        'error': err,
+    }
+    print(json.dumps(out))
+    return 0
+
+
+def cmd_bringup():
+    ensure_loaded()
+    sys_ep = int(time.time())
+    try:
+        rtc_ep = read_rtc_epoch()
+    except OSError:
+        rtc_ep = 0
+
+    if sys_ep < MIN_VALID_EPOCH and rtc_ep >= MIN_VALID_EPOCH:
+        time.clock_settime(time.CLOCK_REALTIME, float(rtc_ep))
+    elif sys_ep >= MIN_VALID_EPOCH and abs(sys_ep - rtc_ep) > 2:
+        write_rtc_epoch(sys_ep)
+    return cmd_status()
+
+
+def cmd_save():
+    if not os.path.exists(RTC_DEV):
+        return 0
+    sys_ep = int(time.time())
+    if sys_ep >= MIN_VALID_EPOCH:
+        write_rtc_epoch(sys_ep)
+    return cmd_status()
+
+
+def main(argv):
+    arg = argv[0] if argv else 'bringup'
+    if arg in ('--status', 'status'):
+        return cmd_status()
+    if arg in ('--save', 'save', 'sync'):
+        return cmd_save()
+    if arg in ('--bringup', 'bringup'):
+        return cmd_bringup()
+    print('usage: titan2-rtc [bringup|status|save|sync]', file=sys.stderr)
+    return 2
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))

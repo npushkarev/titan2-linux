@@ -1,0 +1,11 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-2.0-only
+# Switches Wi-Fi off at shutdown, so that conninfra powers CONN down. A reboot does not reset CONN's power domain:
+# on 2026-11-07 the boot after a reboot with Wi-Fi on found CONN_PWR_CON c200000d, and t2-conn-plat refused to load.
+[ -e /sys/class/net/wlan0 ] || exit 0
+echo 0 > /dev/wmtWifi || { echo "Wi-Fi did not switch off"; exit 0; }
+i=0
+while [ $i -lt 10 ] && [ -e /sys/class/net/wlan0 ]; do sleep 1; i=$((i + 1)); done
+[ -e /sys/module/t2_conn_plat/parameters/report ] && echo 1 > /sys/module/t2_conn_plat/parameters/report
+echo "Wi-Fi switched off after ${i} s"
+exit 0

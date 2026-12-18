@@ -1,0 +1,41 @@
+#!/bin/bash
+# Start I2C11 (gauge) on the running native kernel with titan2-i2c-dev, and print the adapter.
+# The controller reads its clock gates and refuses to bind if they are off.
+# Usage: i2c-up 11
+set -u
+case "${1:-}" in
+11) bus=11d71000.i2c bank=11d73000.syscon ;;
+*) echo 'usage: i2c-up 11' >&2; exit 2 ;;
+esac
+modules=/var/lib/titan2-native-dev/$(uname -r)/work
+devices=/sys/bus/platform/devices
+driver=/sys/bus/platform/drivers/titan2-i2c-dev
+
+# Device links hold the controller back until its clock bank has a driver.
+if [ ! -e /sys/module/titan2_supplier_stub ]; then
+	insmod "$modules/titan2-supplier-stub/titan2-supplier-stub.ko" || exit 1
+fi
+if [ ! -e "$devices/$bank/driver" ]; then
+	echo titan2-supplier-stub > "$devices/$bank/driver_override" || exit 1
+	echo "$bank" > /sys/bus/platform/drivers/titan2-supplier-stub/bind || exit 1
+fi
+if [ ! -e "$devices/$bus/driver" ]; then
+	echo titan2-i2c-dev > "$devices/$bus/driver_override" || exit 1
+	if [ -e /sys/module/titan2_i2c_dev ]; then
+		echo "$bus" > "$driver/bind" || exit 1
+	else
+		insmod "$modules/titan2-i2c-dev/titan2-i2c-dev.ko" || exit 1
+	fi
+fi
+for _ in 1 2 3 4 5 6 7 8 9 10; do
+	adapter=$(basename "$devices/$bus"/i2c-* 2>/dev/null)
+	if [ -e "/sys/bus/i2c/devices/$adapter" ]; then
+		echo "$adapter"
+		exit 0
+	fi
+	sleep 0.2
+done
+echo "no adapter under $bus" >&2
+dmesg | tail -n 8 >&2
+cat /sys/kernel/debug/devices_deferred >&2 2>/dev/null
+exit 1

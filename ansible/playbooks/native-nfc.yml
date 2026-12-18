@@ -1,0 +1,15 @@
+---
+# Installs titan2-nfc, which reads NFC tags through the ST21NFC controller with no Linux NFC stack, and checks that the
+# controller starts. Nothing runs at boot: the controller stays off (VEN low) except while titan2-nfc runs.
+#   ansible-playbook -i ~/.config/titan2-native/inventory.json ansible/playbooks/native-nfc.yml
+#   ... -e native_nfc_poll_seconds=20     also wait that long for a tag held to the back of the phone
+- name: Install NFC tag reading on the Titan 2
+  hosts: native_ram
+  gather_facts: false
+  become: false
+  any_errors_fatal: true
+  vars:
+    ansible_ssh_retries: 0
+    ansible_ssh_use_tty: false
+  roles:
+    - titan2_native_nfc

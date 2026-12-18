@@ -1,0 +1,43 @@
+---
+# Set the phone clock from the Mac on a native Linux boot.
+#
+# The native kernel has no working RTC yet, so every boot starts with a clock in
+# the past and TLS (apt) refuses certificates until this runs. Only the kernel's
+# CLOCK_REALTIME changes, for this boot. The hardware RTC is not written.
+- name: Seed the native boot clock from the controller
+  hosts: native_ram
+  gather_facts: false
+  become: false
+  any_errors_fatal: true
+  vars:
+    ansible_ssh_retries: 0
+    ansible_ssh_use_tty: false
+    native_clock_program: |
+      import json, os, sys, time
+      assert os.geteuid() == 0
+      target = int(sys.argv[1])
+      assert 1700000000 < target < 32503680000
+      before = time.time()
+      changed = abs(before - target) > 5
+      if changed:
+          time.clock_settime(time.CLOCK_REALTIME, target)
+      print(json.dumps({'before': before, 'after': time.time(), 'changed': changed}))
+  tasks:
+    - name: Refuse any other device
+      ansible.builtin.assert:
+        that:
+          - native_expected_serial is match('^TITAN2[0-9A-Za-z]+$')
+          - native_identity_command is string
+    - name: Check identity, then set the clock
+      ansible.builtin.raw: >-
+        {{ native_identity_command }} &&
+        /usr/bin/python3 -I -B -c {{ native_clock_program | quote }} {{ lookup('ansible.builtin.pipe', '/bin/date +%s') }}
+      register: native_clock_result
+      changed_when: "'\"changed\": true' in native_clock_result.stdout"
+      failed_when: >-
+        native_clock_result.rc != 0 or
+        'NATIVE_RAM_SSH_IDENTITY_OK' not in native_clock_result.stdout
+      no_log: true
+    - name: Show the clock result
+      ansible.builtin.debug:
+        msg: "{{ native_clock_result.stdout_lines | last }}"

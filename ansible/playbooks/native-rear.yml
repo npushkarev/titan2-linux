@@ -1,0 +1,11 @@
+---
+# Install and start native rear CO5300 OLED display (OVL3/DSI1) and Hynitron rear touch (I2C2 0x5a).
+- name: Install native rear display and rear touch on Titan 2
+  hosts: native_ram
+  gather_facts: false
+  become: false
+  any_errors_fatal: true
+  vars:
+    native_repo_root: "{{ playbook_dir }}/../.."
+  roles:
+    - titan2_native_rear

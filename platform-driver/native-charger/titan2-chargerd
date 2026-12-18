@@ -1,0 +1,497 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""Charge the battery under native Linux by giving the MT6375 the limits stock Android gives it.
+
+The bootloader leaves the charger enabled with a 500 mA input limit, less than the running
+phone draws, so the battery drains on a cable. This daemon sets three limits, input current
+(AICR), charge current (ICHG) and charge voltage (CV), and turns on the chip's own termination
+at the end-of-charge current, which the bootloader leaves off. It never touches charge
+enable, the power path, OTG, the watchdog or the timers, so the chip's own protections stay as
+the bootloader left them. When the MT6375 TCPC (0x4e) is available, USB-C Rp advertisements
+(1.5 A / 3.0 A) and negotiated USB-PD contracts safely raise limits up to stock 2600 mA, and
+MT6375 ADC telemetry is published alongside charger state in /run/titan2-charger.json.
+
+  titan2-chargerd            run the loop
+  titan2-chargerd --status   print one reading and exit, writing nothing
+"""
+import ctypes
+import fcntl
+import glob
+import importlib.machinery
+import importlib.util
+import json
+import os
+import subprocess
+import sys
+import time
+
+I2C_RDWR, I2C_M_RD = 0x0707, 0x0001
+BUS = '/sys/bus/platform/devices/11280000.i2c'
+ADDRESS = 0x34
+DEV_INFO, TOP1, AICR, MIVR, VCHG, ICHG, EOC, STAT, BC12_STAT, STAT0 = 0x00, 0x20, 0x22, 0x23, 0x25, 0x26, 0x28, 0x34, 0x51, 0xe0
+READ = (DEV_INFO, TOP1, AICR, MIVR, VCHG, ICHG, EOC, STAT, BC12_STAT, STAT0)
+SNAPSHOT_READ = (TOP1, AICR, MIVR, VCHG, ICHG, EOC, STAT, BC12_STAT, STAT0)
+WRITE = (AICR, VCHG, ICHG, EOC)
+EOC_TERMINATE = 0x02           # let the chip stop at its end-of-charge current instead of floating at CV
+
+CV_MV = 4450
+# Port type (BC1.2 result) -> input limit and charge current, mA.
+SDP, CDP, DCP = 13, 14, 15
+LIMITS = {SDP: (1200, 1200), CDP: (1500, 1500), DCP: (2000, 2000)}
+DEFAULT = (1200, 1200)          # Apple, Samsung and unknown adapters
+BOOT = (500, 500)               # what the bootloader leaves; used when too warm or too cold
+WARM_STEP_DC = 420              # tenths of a degree: step down fast charge above 42 C
+WARM_DC, COLD_DC = 450, 20      # tenths of a degree: slow down outside 2..45 C
+MAX_AICR_MA, MAX_ICHG_MA = 2600, 2600
+STATE = '/run/titan2-charger.json'
+HW_CTL_BIN = '/usr/local/sbin/titan2-hw-ctl'
+FRONT_PANEL_PATH = '/sys/class/backlight/titan2-front/panel'
+REAR_PANEL_PATH = '/sys/devices/platform/titan2-rear-kms/panel'
+PERIOD_S = 5
+DARK_PERIOD_S = 15
+KERNEL_DARK_PERIOD_S = 30
+KERNEL_CHG_GLOB = '/sys/bus/i2c/drivers/titan2-mt6375-chg/*-0034'
+DARK_COOL_MIN_DC, DARK_COOL_MAX_DC = 50, 400
+ADC_DARK_PERIOD_S = 30
+CHARGER_ADC_NAMES = ('vbus_mv', 'vsys_mv', 'vbat_mv', 'ibus_ma', 'ibat_ma', 'temp_jc_c')
+TYPEC_PATHS = (
+    '/usr/local/sbin/titan2-typec',
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'native-typec', 'titan2-typec'),
+)
+
+
+class Msg(ctypes.Structure):
+    _fields_ = [('addr', ctypes.c_uint16), ('flags', ctypes.c_uint16),
+                ('len', ctypes.c_uint16), ('buf', ctypes.POINTER(ctypes.c_uint8))]
+
+
+class Rdwr(ctypes.Structure):
+    _fields_ = [('msgs', ctypes.POINTER(Msg)), ('nmsgs', ctypes.c_uint32)]
+
+
+def load_typec_module():
+    for path in TYPEC_PATHS:
+        if os.path.isfile(path):
+            try:
+                loader = importlib.machinery.SourceFileLoader('titan2_typec_helper', path)
+                spec = importlib.util.spec_from_loader('titan2_typec_helper', loader)
+                mod = importlib.util.module_from_spec(spec)
+                loader.exec_module(mod)
+                return mod
+            except Exception:
+                continue
+    return None
+
+
+def aicr_code(ma):
+    if not 100 <= ma <= 3225 or (ma - 100) % 25:
+        raise ValueError('input limit %r' % ma)
+    return (ma - 100) // 25 + 2
+
+
+def ichg_code(ma):
+    if not 300 <= ma <= 2600 or (ma - 300) % 50:
+        raise ValueError('charge current %r' % ma)
+    return (ma - 300) // 50 + 6
+
+
+def cv_code(mv):
+    if not 3900 <= mv <= 4450 or (mv - 3900) % 10:
+        raise ValueError('charge voltage %r' % mv)
+    return (mv - 3900) // 10
+
+
+def _quantize(value, step, low, high):
+    clamped = min(high, max(low, int(value)))
+    return low + ((clamped - low) // step) * step
+
+
+def plan(regs, temperature_dc, typec_rp_ma=0, pd_contract=None):
+    """The register values wanted for this reading. Fields outside each mask are kept."""
+    port = regs[BC12_STAT] & 0x0f
+    present = bool(regs[STAT0] & 1)
+    limits = LIMITS.get(port, DEFAULT)
+    if pd_contract and pd_contract.get('voltage_mv') and pd_contract.get('current_ma'):
+        pd_mv = int(pd_contract['voltage_mv'])
+        pd_ma = int(pd_contract['current_ma'])
+        aicr = _quantize(pd_ma, 25, 500, MAX_AICR_MA)
+        # Buck conversion at higher VBUS (e.g. 9V) can supply higher battery charge current than input current
+        est_ichg = max(aicr, (pd_mv * pd_ma) // 4500)
+        ichg = _quantize(est_ichg, 50, 500, MAX_ICHG_MA)
+        limits = (aicr, ichg)
+    elif typec_rp_ma >= 3000:
+        limits = (max(limits[0], MAX_AICR_MA), max(limits[1], MAX_ICHG_MA))
+    elif typec_rp_ma >= 1500:
+        limits = (max(limits[0], 1500), max(limits[1], 1500))
+
+    if temperature_dc is None or not COLD_DC <= temperature_dc <= WARM_DC:
+        limits = BOOT
+    elif temperature_dc > WARM_STEP_DC:
+        limits = (min(limits[0], 1500), min(limits[1], 1500))
+    if not present:
+        limits = BOOT
+    return {
+        AICR: (regs[AICR] & ~0x7f) | aicr_code(limits[0]),
+        ICHG: (regs[ICHG] & ~0x3f) | ichg_code(limits[1]),
+        VCHG: (regs[VCHG] & ~0x7f) | cv_code(CV_MV),
+        EOC: regs[EOC] | EOC_TERMINATE,
+    }
+
+
+def describe(regs):
+    return {
+        'usb_present': bool(regs[STAT0] & 1),
+        'port': {13: 'SDP', 14: 'CDP', 15: 'DCP', 0: 'none'}.get(regs[BC12_STAT] & 0x0f, 'adapter'),
+        'state': {0: 'sleep', 1: 'ready', 2: 'trickle', 3: 'pre-charge', 4: 'fast charge', 5: 'end of charge',
+                  6: 'background charge', 7: 'done', 8: 'fault', 15: 'OTG'}.get(regs[STAT] & 0x0f, 'unknown'),
+        'charge_enable': regs[TOP1] & 1,
+        'input_limit_ma': 100 + 25 * ((regs[AICR] & 0x7f) - 2),
+        'charge_current_ma': 300 + 50 * ((regs[ICHG] & 0x3f) - 6),
+        'charge_voltage_mv': 3900 + 10 * (regs[VCHG] & 0x7f),
+        'terminates': bool(regs[EOC] & EOC_TERMINATE),
+    }
+
+
+class Chip:
+    def __init__(self):
+        names = glob.glob(BUS + '/i2c-*')
+        if len(names) != 1:
+            raise OSError('no I2C5 adapter under ' + BUS)
+        self.dev = open('/dev/' + os.path.basename(names[0]), 'r+b', buffering=0)
+        try:
+            if self.read(DEV_INFO) & 0xf0 != 0x70:
+                raise OSError('the chip at 0x34 is not an MT6375')
+        except BaseException:
+            self.dev.close()
+            raise
+
+    def close(self):
+        if self.dev is not None:
+            self.dev.close()
+            self.dev = None
+
+    def read(self, register):
+        if register not in READ:
+            raise ValueError('register %#x is not on the read list' % register)
+        out, back = (ctypes.c_uint8 * 1)(register), (ctypes.c_uint8 * 1)()
+        msgs = (Msg * 2)(Msg(ADDRESS, 0, 1, out), Msg(ADDRESS, I2C_M_RD, 1, back))
+        fcntl.ioctl(self.dev, I2C_RDWR, Rdwr(msgs, 2))
+        return back[0]
+
+    def write(self, register, value):
+        if register not in WRITE or not 0 <= value <= 0xff:
+            raise ValueError('register %#x is not on the write list' % register)
+        out = (ctypes.c_uint8 * 2)(register, value)
+        fcntl.ioctl(self.dev, I2C_RDWR, Rdwr((Msg * 1)(Msg(ADDRESS, 0, 2, out)), 1))
+        if self.read(register) != value:
+            raise OSError('register %#x did not take %#x' % (register, value))
+
+    def snapshot(self):
+        return {register: self.read(register) for register in SNAPSHOT_READ}
+
+
+def battery_temperature_dc():
+    for path in glob.glob('/sys/class/power_supply/*/temp'):
+        try:
+            with open(path) as stream:
+                return int(stream.read().strip())
+        except (OSError, ValueError):
+            continue
+    return None
+
+
+def step(chip, typec_rp_ma=0, pd_contract=None, temperature_dc=None):
+    regs = chip.snapshot()
+    if temperature_dc is None:
+        temperature_dc = battery_temperature_dc()
+    wanted = plan(regs, temperature_dc, typec_rp_ma=typec_rp_ma, pd_contract=pd_contract)
+    changed = False
+    for register, value in wanted.items():
+        if regs[register] != value:
+            chip.write(register, value)
+            changed = True
+    return describe(chip.snapshot() if changed else regs), changed
+
+
+def _publish_state(info):
+    temporary = STATE + '.new'
+    with open(temporary, 'w') as stream:
+        json.dump(info, stream, sort_keys=True)
+    os.chmod(temporary, 0o644)
+    os.replace(temporary, STATE)
+
+
+def any_screen_on(front_path=FRONT_PANEL_PATH, rear_path=REAR_PANEL_PATH):
+    for p in (front_path, rear_path):
+        try:
+            with open(p, encoding='utf-8') as stream:
+                if stream.read().strip() == 'on':
+                    return True
+        except OSError:
+            pass
+    return False
+
+
+def should_sample_adc(now_s, last_adc_s, screen_on, vbus_changed, dark_period_s=ADC_DARK_PERIOD_S):
+    if last_adc_s is None or screen_on or vbus_changed:
+        return True
+    return (now_s - last_adc_s) >= dark_period_s
+
+
+def parse_kv_line(text):
+    out = {}
+    for tok in text.strip().split():
+        if '=' in tok:
+            k, v = tok.split('=', 1)
+            out[k] = v
+    return out
+
+
+class KernelChip:
+    """Sysfs adapter for titan2-mt6375-chg kernel driver (owns I2C5 0x34 + EINT 15 IRQ)."""
+
+    def __init__(self, sysfs_dir):
+        self.sysfs_dir = sysfs_dir
+        self._last_rp = None
+        self._last_pd = None
+
+    @classmethod
+    def find(cls, pattern=KERNEL_CHG_GLOB):
+        matches = glob.glob(pattern)
+        if len(matches) == 1 and os.path.isfile(os.path.join(matches[0], 'status_summary')):
+            return cls(matches[0])
+        return None
+
+    def close(self):
+        pass
+
+    def _read_text(self, name):
+        with open(os.path.join(self.sysfs_dir, name), encoding='utf-8') as stream:
+            return stream.read().strip()
+
+    def _write_text(self, name, value):
+        with open(os.path.join(self.sysfs_dir, name), 'w', encoding='utf-8') as stream:
+            stream.write(f'{value}\n')
+
+    def read_status(self):
+        raw = self._read_text('status_summary')
+        # state may contain a space (e.g. "fast charge", "end of charge", "background charge")
+        info = {}
+        parts = raw.split()
+        i = 0
+        while i < len(parts):
+            tok = parts[i]
+            if '=' not in tok:
+                i += 1
+                continue
+            k, v = tok.split('=', 1)
+            while i + 1 < len(parts) and '=' not in parts[i + 1]:
+                i += 1
+                v += ' ' + parts[i]
+            info[k] = v
+            i += 1
+        return {
+            'usb_present': info.get('usb_present') == '1',
+            'port': info.get('port', 'none'),
+            'state': info.get('state', 'unknown'),
+            'charge_enable': int(info.get('charge_enable', '0')),
+            'input_limit_ma': int(info.get('input_limit_ma', '500')),
+            'charge_current_ma': int(info.get('charge_current_ma', '500')),
+            'charge_voltage_mv': int(info.get('charge_voltage_mv', '4450')),
+            'terminates': info.get('terminates') == '1',
+            'driver': 'kernel',
+            'irq': int(info.get('irq', '0')),
+            'irqs': int(info.get('irqs', '0')),
+        }
+
+    def read_adc(self):
+        kv = parse_kv_line(self._read_text('adc'))
+        return {k: float(kv[k]) for k in CHARGER_ADC_NAMES if k in kv}
+
+    def apply_limits(self, typec_rp_ma=0, pd_contract=None):
+        changed = False
+        rp_val = int(typec_rp_ma or 0)
+        if rp_val != self._last_rp:
+            self._write_text('typec_rp_ma', rp_val)
+            self._last_rp = rp_val
+            changed = True
+        pd_tuple = (
+            int(pd_contract['voltage_mv']), int(pd_contract['current_ma'])
+        ) if (pd_contract and pd_contract.get('voltage_mv') and pd_contract.get('current_ma')) else (0, 0)
+        if pd_tuple != self._last_pd:
+            self._write_text('pd_contract', f'{pd_tuple[0]} {pd_tuple[1]}')
+            self._last_pd = pd_tuple
+            changed = True
+        return self.read_status(), changed
+
+
+def loop_period_s(screen_on, vbus_changed, changed, temperature_dc, kernel_irq=False):
+    """Use 5 s cadence while active, transitioning, or warm/cold; relax when steady and dark."""
+    if screen_on or vbus_changed or changed:
+        return PERIOD_S
+    if temperature_dc is None or not DARK_COOL_MIN_DC <= temperature_dc <= DARK_COOL_MAX_DC:
+        return PERIOD_S
+    return KERNEL_DARK_PERIOD_S if kernel_irq else DARK_PERIOD_S
+
+
+def _sync_headset_mux(typec_mod, tcpc_info, prev_audio):
+    is_audio = bool(tcpc_info and tcpc_info.get('accessory') == 'analog_audio' and not tcpc_info.get('vbus_present'))
+    if is_audio == prev_audio:
+        return is_audio
+    mode = 'audio' if is_audio else 'usb'
+    switched = False
+    try:
+        i2c6 = typec_mod.I2CBus(typec_mod.I2C6_BUS)
+        try:
+            typec_mod.set_et7480_mode(i2c6, mode, tcpc_state=tcpc_info)
+            switched = True
+        finally:
+            i2c6.close()
+    except (OSError, ValueError):
+        pass
+    if switched and os.path.exists(HW_CTL_BIN):
+        try:
+            subprocess.run(
+                [HW_CTL_BIN, 'headset-alsa', mode],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL, timeout=5, check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return is_audio
+
+
+def main():
+    kernel_chip = KernelChip.find()
+    chip = None if kernel_chip is not None else Chip()
+    typec_mod = load_typec_module()
+
+    if sys.argv[1:] == ['--status']:
+        info = kernel_chip.read_status() if kernel_chip is not None else describe(chip.snapshot())
+        info['battery_temperature_dc'] = battery_temperature_dc()
+        if kernel_chip is not None:
+            try:
+                info['adc'] = kernel_chip.read_adc()
+            except OSError:
+                pass
+        if typec_mod is not None:
+            try:
+                bus = typec_mod.I2CBus(typec_mod.I2C5_BUS)
+                try:
+                    info['typec'] = typec_mod.read_mt6375_tcpc(bus)
+                    if kernel_chip is None:
+                        info['adc'] = typec_mod.read_mt6375_adc(bus)
+                finally:
+                    bus.close()
+            except OSError:
+                pass
+        print(json.dumps(info, sort_keys=True))
+        return 0
+    if sys.argv[1:]:
+        print(__doc__, file=sys.stderr)
+        return 2
+
+    last = None
+    last_published = None
+    last_adc = None
+    last_adc_s = None
+    prev_present = False
+    prev_audio = False
+    pd_contract = None
+    pd_reason = 'none'
+
+    typec_bus = None
+
+    def get_typec_bus():
+        nonlocal typec_bus
+        if typec_bus is None and typec_mod is not None:
+            typec_bus = typec_mod.I2CBus(typec_mod.I2C5_BUS)
+        return typec_bus
+
+    def drop_typec_bus():
+        nonlocal typec_bus
+        if typec_bus is not None:
+            try:
+                typec_bus.close()
+            except OSError:
+                pass
+            typec_bus = None
+
+    if typec_mod is not None:
+        try:
+            typec_mod.init_tcpc_lowpower(get_typec_bus())
+        except OSError:
+            drop_typec_bus()
+
+    while True:
+        now_s = time.monotonic()
+        screen_on = any_screen_on()
+        vbus_changed = False
+        tcpc_info = None
+        adc_info = last_adc
+        if typec_mod is not None:
+            try:
+                bus = get_typec_bus()
+                tcpc_info = typec_mod.read_mt6375_tcpc(bus)
+                vbus_now = bool(tcpc_info.get('vbus_present'))
+                vbus_changed = vbus_now != prev_present
+                if vbus_now and not prev_present and tcpc_info.get('orientation') in ('cc1', 'cc2'):
+                    pd_res = typec_mod.negotiate_pd_sink(bus)
+                    pd_contract = pd_res.get('contract') if pd_res.get('pd_active') else None
+                    pd_reason = pd_res.get('reason', 'unknown')
+                elif not vbus_now:
+                    pd_contract = None
+                    pd_reason = 'detached'
+                prev_present = vbus_now
+                if should_sample_adc(now_s, last_adc_s, screen_on, vbus_changed):
+                    if kernel_chip is not None:
+                        adc_info = kernel_chip.read_adc()
+                    else:
+                        adc_info = typec_mod.read_mt6375_adc(bus, names=CHARGER_ADC_NAMES)
+                    last_adc = adc_info
+                    last_adc_s = now_s
+            except OSError:
+                drop_typec_bus()
+            prev_audio = _sync_headset_mux(typec_mod, tcpc_info, prev_audio)
+
+        rp_ma = tcpc_info['rp_ma'] if tcpc_info else 0
+        temp_dc = battery_temperature_dc()
+        if kernel_chip is not None:
+            info, changed = kernel_chip.apply_limits(typec_rp_ma=rp_ma, pd_contract=pd_contract)
+        else:
+            info, changed = step(chip, typec_rp_ma=rp_ma, pd_contract=pd_contract, temperature_dc=temp_dc)
+        info['battery_temperature_dc'] = temp_dc
+        if tcpc_info is not None:
+            info['typec'] = {
+                'orientation': tcpc_info['orientation'],
+                'rp_ma': tcpc_info['rp_ma'],
+                'cc1': tcpc_info['cc1'],
+                'cc2': tcpc_info['cc2'],
+                'accessory': tcpc_info['accessory'],
+                'cable_typec': tcpc_info['cable_typec'],
+            }
+            info['pd'] = {'active': pd_contract is not None, 'reason': pd_reason, 'contract': pd_contract}
+        if adc_info is not None:
+            info['adc'] = {
+                'vbus_mv': adc_info['vbus_mv'],
+                'ibus_ma': adc_info['ibus_ma'],
+                'vbat_mv': adc_info['vbat_mv'],
+                'ibat_ma': adc_info['ibat_ma'],
+                'vsys_mv': adc_info['vsys_mv'],
+                'temp_jc_c': adc_info['temp_jc_c'],
+            }
+
+        # Print log line only when charge policy/state changes (not every ADC jitter)
+        core = {k: v for k, v in info.items() if k != 'adc'}
+        if changed or core != last:
+            print(json.dumps(core, sort_keys=True), flush=True)
+            last = core
+        if info != last_published:
+            _publish_state(info)
+            last_published = info
+        time.sleep(loop_period_s(screen_on, vbus_changed, changed, temp_dc,
+                                 kernel_irq=(kernel_chip is not None)))
+
+
+if __name__ == '__main__':
+    sys.exit(main())

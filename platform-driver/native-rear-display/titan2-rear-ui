@@ -1,0 +1,1329 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""Titan 2 rear CO5300 OLED UI & controller over DRM/KMS (/sys/devices/platform/titan2-rear-kms).
+
+Renders crisp clock, notifications/status, battery/USB-C/PD power telemetry, and interactive
+quick controls (flashlight toggle) directly into a DRM dumb buffer (410x502 XRGB8888).
+Wakes on taps from titan2-rear-touch, cycles pages on tap, toggles the flashlight on the
+Tools page bottom button, and sleeps on swipe or after inactivity.
+
+  titan2-rear-ui status
+  titan2-rear-ui draw [--page clock|power|tools|pattern] [--brightness 180]
+  titan2-rear-ui off
+  titan2-rear-ui ctl status|wake|sleep|set [--enabled 0|1] [--brightness N] [--timeout N] [--page NAME]
+  titan2-rear-ui daemon [--timeout 15] [--brightness 180]
+"""
+import argparse
+import ctypes
+import fcntl
+import glob
+import json
+import mmap
+import os
+import select
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import time
+
+REAR_W = 410
+REAR_H = 502
+SYSFS_BASE = '/sys/devices/platform/titan2-rear-kms'
+CHARGER_STATE = '/run/titan2-charger.json'
+CONFIG_PATH = '/etc/titan2-rear.json'
+CMD_PATH = '/run/titan2-rear-cmd.json'
+STATE_PATH = '/run/titan2-rear-state.json'
+PID_PATH = '/run/titan2-rear-ui.pid'
+TORCH_BIN = '/usr/local/sbin/titan2-torch'
+PROFILE_BIN = '/usr/local/sbin/titan2-power-profile'
+RTC_BIN = '/usr/local/sbin/titan2-rtc'
+TOUCH_NAME = 'titan2-rear-touch'
+TOUCH_DRIVER_DIR = '/sys/bus/i2c/drivers/titan2-rear-touch'
+PAGES = ('clock', 'power', 'tools', 'pattern')
+TORCH_BTN_Y0 = 280
+SWIPE_THRESHOLD = 80
+ACTIVE_POWER_POLL_S = 5.0
+DARK_POWER_POLL_S = 15.0
+
+# Linux DRM mode ioctls (uapi/drm/drm.h, 64-bit little-endian)
+DRM_IOCTL_MODE_GETRESOURCES = 0xC04064A0
+DRM_IOCTL_MODE_SETCRTC = 0xC06864A2
+DRM_IOCTL_MODE_GETCONNECTOR = 0xC05064A7
+DRM_IOCTL_MODE_ADDFB = 0xC01C64AE
+DRM_IOCTL_MODE_RMFB = 0xC00464AF
+DRM_IOCTL_MODE_DIRTYFB = 0xC01864B1
+DRM_IOCTL_MODE_CREATE_DUMB = 0xC02064B2
+DRM_IOCTL_MODE_MAP_DUMB = 0xC01064B3
+DRM_IOCTL_MODE_DESTROY_DUMB = 0xC00464B4
+
+# Compact 5x7 uppercase/numeric bitmap font (each row is 5 MSB bits)
+FONT_5X7 = {
+    ' ': (0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00),
+    '0': (0x0e, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0e),
+    '1': (0x04, 0x0c, 0x04, 0x04, 0x04, 0x04, 0x0e),
+    '2': (0x0e, 0x11, 0x01, 0x06, 0x08, 0x10, 0x1f),
+    '3': (0x1e, 0x01, 0x01, 0x0e, 0x01, 0x01, 0x1e),
+    '4': (0x02, 0x06, 0x0a, 0x12, 0x1f, 0x02, 0x02),
+    '5': (0x1f, 0x10, 0x1e, 0x01, 0x01, 0x11, 0x0e),
+    '6': (0x06, 0x08, 0x10, 0x1e, 0x11, 0x11, 0x0e),
+    '7': (0x1f, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08),
+    '8': (0x0e, 0x11, 0x11, 0x0e, 0x11, 0x11, 0x0e),
+    '9': (0x0e, 0x11, 0x11, 0x0f, 0x01, 0x02, 0x0c),
+    ':': (0x00, 0x04, 0x04, 0x00, 0x04, 0x04, 0x00),
+    '.': (0x00, 0x00, 0x00, 0x00, 0x00, 0x0c, 0x0c),
+    '-': (0x00, 0x00, 0x00, 0x1f, 0x00, 0x00, 0x00),
+    '+': (0x00, 0x04, 0x04, 0x1f, 0x04, 0x04, 0x00),
+    '/': (0x01, 0x02, 0x02, 0x04, 0x08, 0x08, 0x10),
+    '%': (0x18, 0x19, 0x02, 0x04, 0x08, 0x13, 0x03),
+    '!': (0x04, 0x04, 0x04, 0x04, 0x04, 0x00, 0x04),
+    'A': (0x0e, 0x11, 0x11, 0x1f, 0x11, 0x11, 0x11),
+    'B': (0x1e, 0x11, 0x11, 0x1e, 0x11, 0x11, 0x1e),
+    'C': (0x0e, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0e),
+    'D': (0x1c, 0x12, 0x11, 0x11, 0x11, 0x12, 0x1c),
+    'E': (0x1f, 0x10, 0x10, 0x1e, 0x10, 0x10, 0x1f),
+    'F': (0x1f, 0x10, 0x10, 0x1e, 0x10, 0x10, 0x10),
+    'G': (0x0e, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0f),
+    'H': (0x11, 0x11, 0x11, 0x1f, 0x11, 0x11, 0x11),
+    'I': (0x0e, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0e),
+    'J': (0x07, 0x02, 0x02, 0x02, 0x12, 0x12, 0x0c),
+    'K': (0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11),
+    'L': (0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1f),
+    'M': (0x11, 0x1b, 0x15, 0x15, 0x11, 0x11, 0x11),
+    'N': (0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11),
+    'O': (0x0e, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0e),
+    'P': (0x1e, 0x11, 0x11, 0x1e, 0x10, 0x10, 0x10),
+    'Q': (0x0e, 0x11, 0x11, 0x11, 0x15, 0x12, 0x0d),
+    'R': (0x1e, 0x11, 0x11, 0x1e, 0x14, 0x12, 0x11),
+    'S': (0x0f, 0x10, 0x10, 0x0e, 0x01, 0x01, 0x1e),
+    'T': (0x1f, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04),
+    'U': (0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0e),
+    'V': (0x11, 0x11, 0x11, 0x11, 0x11, 0x0a, 0x04),
+    'W': (0x11, 0x11, 0x11, 0x15, 0x15, 0x1b, 0x11),
+    'X': (0x11, 0x11, 0x0a, 0x04, 0x0a, 0x11, 0x11),
+    'Y': (0x11, 0x11, 0x0a, 0x04, 0x04, 0x04, 0x04),
+    'Z': (0x1f, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1f),
+}
+
+
+def pack_xrgb(r, g, b):
+    return struct.pack('<BBBB', b & 0xff, g & 0xff, r & 0xff, 0xff)
+
+
+class Canvas:
+    """Fast pure-Python XRGB8888 framebuffer (410x502) using slice row fills."""
+
+    def __init__(self, width=REAR_W, height=REAR_H, pitch=None):
+        self.width = width
+        self.height = height
+        self.pitch = pitch if pitch is not None else width * 4
+        self.buf = bytearray(self.pitch * height)
+
+    def clear(self, r=0, g=0, b=0):
+        px = pack_xrgb(r, g, b)
+        row = px * self.width + b'\x00' * (self.pitch - self.width * 4)
+        self.buf[:] = row * self.height
+
+    def fill_rect(self, x, y, w, h, rgb):
+        x0 = max(0, int(x))
+        y0 = max(0, int(y))
+        x1 = min(self.width, int(x + w))
+        y1 = min(self.height, int(y + h))
+        if x0 >= x1 or y0 >= y1:
+            return
+        span = pack_xrgb(*rgb) * (x1 - x0)
+        row_bytes = (x1 - x0) * 4
+        for yy in range(y0, y1):
+            off = yy * self.pitch + x0 * 4
+            self.buf[off:off + row_bytes] = span
+
+    def draw_text(self, x, y, text, scale=2, rgb=(245, 240, 232)):
+        cx = int(x)
+        for ch in text.upper():
+            glyph = FONT_5X7.get(ch, FONT_5X7[' '])
+            for gy, row in enumerate(glyph):
+                if not row:
+                    continue
+                for gx in range(5):
+                    if row & (1 << (4 - gx)):
+                        self.fill_rect(cx + gx * scale, y + gy * scale, scale, scale, rgb)
+            cx += 6 * scale
+
+    def text_width(self, text, scale=2):
+        return max(0, len(text) * 6 * scale - scale)
+
+    def draw_centered(self, y, text, scale=2, rgb=(245, 240, 232)):
+        w = self.text_width(text, scale)
+        self.draw_text((self.width - w) // 2, y, text, scale=scale, rgb=rgb)
+
+
+def _read_text(path):
+    try:
+        with open(path) as stream:
+            return stream.read().strip()
+    except OSError:
+        return ''
+
+
+def _atomic_write_json(path, obj):
+    tmp = path + '.tmp'
+    with open(tmp, 'w', encoding='utf-8') as stream:
+        json.dump(obj, stream, sort_keys=True)
+        stream.write('\n')
+    os.replace(tmp, path)
+
+
+def load_config(path=CONFIG_PATH, default_timeout=15, default_brightness=180):
+    cfg = {
+        'enabled': True,
+        'notify_wake': True,
+        'quiet_enabled': False,
+        'quiet_start': 23,
+        'quiet_end': 7,
+        'brightness': max(20, min(255, int(default_brightness))),
+        'timeout_s': max(0, min(300, int(default_timeout))),
+        'page': 'clock',
+    }
+    try:
+        with open(path, encoding='utf-8') as stream:
+            data = json.load(stream)
+        if isinstance(data, dict):
+            if 'enabled' in data:
+                cfg['enabled'] = bool(data['enabled'])
+            if 'notify_wake' in data:
+                cfg['notify_wake'] = bool(data['notify_wake'])
+            if 'quiet_enabled' in data:
+                cfg['quiet_enabled'] = bool(data['quiet_enabled'])
+            if 'quiet_start' in data:
+                cfg['quiet_start'] = max(0, min(23, int(data['quiet_start'])))
+            if 'quiet_end' in data:
+                cfg['quiet_end'] = max(0, min(23, int(data['quiet_end'])))
+            if 'brightness' in data:
+                cfg['brightness'] = max(20, min(255, int(data['brightness'])))
+            if 'timeout_s' in data:
+                cfg['timeout_s'] = max(0, min(300, int(data['timeout_s'])))
+            if data.get('page') in PAGES:
+                cfg['page'] = data['page']
+    except (OSError, ValueError, TypeError):
+        pass
+    return cfg
+
+
+def is_quiet_hour(cfg, now_struct=None):
+    """Return True if Night DND quiet hours are enabled and active at now_struct."""
+    if not (cfg or {}).get('quiet_enabled', False):
+        return False
+    if now_struct is None:
+        now_struct = time.localtime()
+    start = int(cfg.get('quiet_start', 23)) % 24
+    end = int(cfg.get('quiet_end', 7)) % 24
+    hour = int(now_struct.tm_hour) % 24
+    if start == end:
+        return True
+    if start > end:
+        return hour >= start or hour < end
+    return start <= hour < end
+
+
+def should_wake_for_alert(alert, cfg, now_struct=None):
+    """Return True if a phone alert should wake the rear OLED under current config and quiet hours.
+    Incoming calls always wake; SMS auto-wake is suppressed during active quiet hours."""
+    if not alert or not (cfg or {}).get('enabled', True) or not (cfg or {}).get('notify_wake', True):
+        return False
+    if alert == 'incoming':
+        return True
+    if alert == 'sms' and is_quiet_hour(cfg, now_struct):
+        return False
+    return True
+
+
+def evaluate_power_event(prev_snap, cur_snap):
+    """Return ('charger_plugged'|'low_battery'|None) for rear OLED power state transitions."""
+    if not prev_snap or not cur_snap:
+        return None
+    if not prev_snap.get('usb_present') and cur_snap.get('usb_present'):
+        return 'charger_plugged'
+    prev_cap = prev_snap.get('capacity')
+    cur_cap = cur_snap.get('capacity')
+    cur_status = cur_snap.get('status', '')
+    if (prev_cap is not None and cur_cap is not None and prev_cap > 15 and cur_cap <= 15
+            and cur_status == 'Discharging'):
+        return 'low_battery'
+    return None
+
+
+def should_wake_for_power_event(event, cfg, now_struct=None):
+    """Return True if a charger/battery event should wake the rear OLED (quiet hours suppress it)."""
+    if not event or not (cfg or {}).get('enabled', True) or not (cfg or {}).get('notify_wake', True):
+        return False
+    return not is_quiet_hour(cfg, now_struct)
+
+
+def should_touch_sleep(cfg, awake, now_struct=None):
+    """Return True when the rear CST92xx touch controller can be powered down to save power.
+    Daytime tap-to-wake needs touch powered while enabled; when disabled or dark during Night DND,
+    powering off rear touch avoids idle current draw."""
+    if not (cfg or {}).get('enabled', True):
+        return True
+    return (not awake) and is_quiet_hour(cfg, now_struct)
+
+
+def read_power_snapshot():
+    """Lightweight poll of battery capacity/status and charger usb_present without spawning subprocesses."""
+    snap = {'capacity': None, 'status': '', 'usb_present': False}
+    for base in sorted(glob.glob('/sys/class/power_supply/*')):
+        if _read_text(os.path.join(base, 'type')) != 'Battery':
+            continue
+        try:
+            snap['capacity'] = int(_read_text(os.path.join(base, 'capacity')))
+        except ValueError:
+            pass
+        snap['status'] = _read_text(os.path.join(base, 'status'))
+        break
+    try:
+        with open(CHARGER_STATE, encoding='utf-8') as stream:
+            snap['usb_present'] = bool(json.load(stream).get('usb_present'))
+    except (OSError, ValueError):
+        pass
+    return snap
+
+
+def read_als_lux():
+    """Read ambient light (lux) from SCP titan2-als IIO device. Called only when tools page renders."""
+    for base in sorted(glob.glob('/sys/bus/iio/devices/iio:device*')):
+        if _read_text(os.path.join(base, 'name')) == 'titan2-als':
+            try:
+                return max(0, int(_read_text(os.path.join(base, 'in_illuminance_raw'))))
+            except ValueError:
+                return None
+    return None
+
+
+def save_config(cfg, path=CONFIG_PATH):
+    parent = os.path.dirname(path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    _atomic_write_json(path, cfg)
+
+
+def read_wlan_ip():
+    try:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            res = fcntl.ioctl(sock.fileno(), 0x8915, struct.pack('256s', b'wlan0'))
+            return socket.inet_ntoa(res[20:24])
+        finally:
+            sock.close()
+    except OSError:
+        return ''
+
+
+def read_torch_on():
+    led = '/sys/class/leds/titan2:torch/brightness'
+    if os.path.exists(led):
+        try:
+            return int(_read_text(led)) > 0
+        except ValueError:
+            pass
+    if not os.path.exists(TORCH_BIN):
+        return False
+    try:
+        done = subprocess.run([TORCH_BIN, 'status'], stdin=subprocess.DEVNULL,
+                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                              timeout=2, check=False)
+        return done.returncode == 0 and done.stdout.decode('utf-8', 'replace').strip() == 'on'
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def toggle_torch():
+    want = 'off' if read_torch_on() else 'on'
+    try:
+        subprocess.run([TORCH_BIN, want], stdin=subprocess.DEVNULL,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                       timeout=3, check=False)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+def read_uptime_text():
+    raw = _read_text('/proc/uptime')
+    try:
+        secs = int(float(raw.split()[0]))
+        days, rem = divmod(secs, 86400)
+        hrs, rem = divmod(rem, 3600)
+        mins = rem // 60
+        if days > 0:
+            return f'{days}D {hrs}H {mins}M'
+        return f'{hrs}H {mins:02d}M'
+    except (ValueError, IndexError):
+        return ''
+
+
+def read_phone_status():
+    """Query org.titan2.Phone over system D-Bus for call state and unread SMS count only.
+    Never reads, returns, or logs caller numbers or SMS message content."""
+    info = {'call_state': '', 'pending_sms': 0, 'latest_sms_id': ''}
+    try:
+        import dbus  # pylint: disable=import-outside-toplevel
+        bus = dbus.SystemBus()
+        obj = bus.get_object('org.titan2.Phone', '/org/titan2/Phone')
+        iface = dbus.Interface(obj, 'org.titan2.Phone')
+        calls = iface.Calls(timeout=1.0)
+        states = [str(c[1]) for c in calls] if calls else []
+        if 'incoming' in states:
+            info['call_state'] = 'incoming'
+        elif 'active' in states:
+            info['call_state'] = 'active'
+        elif states:
+            info['call_state'] = states[0]
+        msgs = iface.Messages(timeout=1.0)
+        if msgs:
+            info['pending_sms'] = len(msgs)
+            info['latest_sms_id'] = str(msgs[-1][0])
+    except Exception:
+        pass
+    return info
+
+
+def evaluate_phone_alert(prev_status, cur_status):
+    """Return ('incoming'|'sms'|None) when a new call or new unread SMS should wake the rear OLED."""
+    prev_call = (prev_status or {}).get('call_state', '')
+    cur_call = (cur_status or {}).get('call_state', '')
+    if cur_call == 'incoming' and prev_call != 'incoming':
+        return 'incoming'
+    prev_sms_id = (prev_status or {}).get('latest_sms_id', '')
+    cur_sms_id = (cur_status or {}).get('latest_sms_id', '')
+    cur_sms_cnt = int((cur_status or {}).get('pending_sms', 0) or 0)
+    prev_sms_cnt = int((prev_status or {}).get('pending_sms', 0) or 0)
+    if cur_sms_cnt > 0 and (cur_sms_cnt > prev_sms_cnt or (cur_sms_id and cur_sms_id != prev_sms_id)):
+        return 'sms'
+    return None
+
+
+class PhoneSignalWatcher:
+    """Non-blocking dbus-monitor pipe for org.titan2.Phone Changed signals."""
+
+    def __init__(self):
+        self.proc = None
+        self.fd = -1
+        self._start()
+
+    def _start(self):
+        try:
+            self.proc = subprocess.Popen(
+                ['dbus-monitor', '--system', '--profile',
+                 "type='signal',interface='org.titan2.Phone',member='Changed'"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+            )
+            self.fd = self.proc.stdout.fileno()
+            os.set_blocking(self.fd, False)
+        except OSError:
+            self.proc = None
+            self.fd = -1
+
+    def drain_changed(self):
+        if self.fd < 0:
+            return False
+        got = False
+        try:
+            data = os.read(self.fd, 8192)
+            if not data:
+                self.close()
+                return False
+            if b'Changed' in data:
+                got = True
+        except BlockingIOError:
+            pass
+        except OSError:
+            self.close()
+        return got
+
+    def close(self):
+        if self.proc is not None:
+            try:
+                self.proc.terminate()
+                self.proc.wait(timeout=1)
+            except Exception:
+                try:
+                    self.proc.kill()
+                except Exception:
+                    pass
+            self.proc = None
+        self.fd = -1
+
+
+def read_telemetry(phone_status=None, include_als=False, cfg=None):
+    cap = None
+    status = ''
+    cur_ma = None
+    volt_mv = None
+    batt_temp_c = None
+    charge_full_mah = None
+    charge_design_mah = None
+    cycle_count = None
+    for base in sorted(glob.glob('/sys/class/power_supply/*')):
+        if _read_text(os.path.join(base, 'type')) != 'Battery':
+            continue
+        try:
+            cap = int(_read_text(os.path.join(base, 'capacity')))
+        except ValueError:
+            pass
+        status = _read_text(os.path.join(base, 'status'))
+        try:
+            cur_ma = int(_read_text(os.path.join(base, 'current_now'))) // 1000
+        except ValueError:
+            pass
+        try:
+            volt_mv = int(_read_text(os.path.join(base, 'voltage_now'))) // 1000
+        except ValueError:
+            pass
+        try:
+            batt_temp_c = int(_read_text(os.path.join(base, 'temp'))) / 10.0
+        except ValueError:
+            pass
+        try:
+            charge_full_mah = int(_read_text(os.path.join(base, 'charge_full'))) // 1000
+        except ValueError:
+            pass
+        try:
+            charge_design_mah = int(_read_text(os.path.join(base, 'charge_full_design'))) // 1000
+        except ValueError:
+            pass
+        try:
+            cycle_count = int(_read_text(os.path.join(base, 'cycle_count')))
+        except ValueError:
+            pass
+        break
+
+    charger = {}
+    try:
+        with open(CHARGER_STATE) as stream:
+            charger = json.load(stream)
+    except (OSError, ValueError):
+        pass
+
+    cpu_c = None
+    temps = []
+    try:
+        lvts = int(_read_text('/sys/devices/platform/titan2-thermal/temp_max_mc'))
+        if 0 < lvts < 150000:
+            temps.append(lvts)
+    except ValueError:
+        pass
+    for path in glob.glob('/sys/class/thermal/thermal_zone*/temp'):
+        try:
+            v = int(_read_text(path))
+            if 0 < v < 150000:
+                temps.append(v)
+        except ValueError:
+            pass
+    if temps:
+        cpu_c = round(max(temps) / 1000.0, 1)
+
+    gpu_on = _read_text('/sys/module/titan2_gpueb/parameters/gpu_on')
+    gpu_idle = _read_text('/sys/module/titan2_gpueb/parameters/idle_power_off')
+    rtc_utc = ''
+    if os.path.exists('/sys/class/rtc/rtc0/time'):
+        rtc_utc = _read_text('/sys/class/rtc/rtc0/time')
+
+    profile = ''
+    if os.path.exists(PROFILE_BIN):
+        try:
+            done = subprocess.run([PROFILE_BIN, 'get'], stdin=subprocess.DEVNULL,
+                                  stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                  timeout=1, check=False)
+            if done.returncode == 0:
+                profile = done.stdout.decode('utf-8', 'replace').strip()
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+    if phone_status is None:
+        phone_status = read_phone_status()
+
+    return {
+        'capacity': cap,
+        'status': status,
+        'current_ma': cur_ma,
+        'voltage_mv': volt_mv,
+        'batt_temp_c': batt_temp_c,
+        'charge_full_mah': charge_full_mah,
+        'charge_design_mah': charge_design_mah,
+        'cycle_count': cycle_count,
+        'cpu_temp_c': cpu_c,
+        'charger': charger,
+        'wlan_ip': read_wlan_ip(),
+        'torch_on': read_torch_on(),
+        'uptime': read_uptime_text(),
+        'gpu_on': gpu_on == 'Y',
+        'gpu_idle_pm': gpu_idle == 'Y',
+        'rtc_time': rtc_utc,
+        'profile': profile,
+        'call_state': phone_status.get('call_state', ''),
+        'pending_sms': int(phone_status.get('pending_sms', 0) or 0),
+        'als_lux': read_als_lux() if include_als else None,
+        'quiet_enabled': bool((cfg or {}).get('quiet_enabled', False)),
+        'quiet_active': is_quiet_hour(cfg) if cfg else False,
+    }
+
+
+def render_page(canvas, page, telemetry, now_struct=None):
+    if now_struct is None:
+        now_struct = time.localtime()
+    if page == 'pattern':
+        canvas.clear(10, 10, 14)
+        canvas.fill_rect(0, 0, canvas.width, 4, (255, 255, 255))
+        canvas.fill_rect(0, canvas.height - 4, canvas.width, 4, (255, 255, 255))
+        canvas.fill_rect(0, 0, 4, canvas.height, (255, 255, 255))
+        canvas.fill_rect(canvas.width - 4, 0, 4, canvas.height, (255, 255, 255))
+        bars = [((220, 40, 40), 'RED'), ((40, 200, 60), 'GREEN'), ((40, 110, 235), 'BLUE')]
+        for idx, (rgb, label) in enumerate(bars):
+            y = 48 + idx * 120
+            canvas.fill_rect(28, y, canvas.width - 56, 92, rgb)
+            canvas.draw_centered(y + 32, label, scale=4, rgb=(255, 255, 255))
+        canvas.draw_centered(432, '410X502 CO5300', scale=3, rgb=(240, 220, 160))
+        return
+
+    canvas.clear(0, 0, 0)  # True OLED black saves power
+    accent = (215, 119, 87)  # Warm Titan 2 copper/coral accent
+    dim = (145, 148, 160)
+    bright = (245, 245, 245)
+    green = (78, 205, 140)
+    amber = (240, 185, 70)
+    cyan = (90, 185, 235)
+
+    # Top accent bar + centered page dots
+    canvas.fill_rect(36, 16, canvas.width - 72, 4, accent)
+    dots_w = len(PAGES) * 18 - 8
+    dot_x0 = (canvas.width - dots_w) // 2
+    for i, name in enumerate(PAGES):
+        col = accent if name == page else (55, 55, 62)
+        canvas.fill_rect(dot_x0 + i * 18, 28, 10, 10, col)
+
+    cap = telemetry.get('capacity')
+    cur_ma = telemetry.get('current_ma')
+    volt_mv = telemetry.get('voltage_mv')
+    chg = telemetry.get('charger') or {}
+    adc = chg.get('adc') or {}
+    typec = chg.get('typec') or {}
+    pd = chg.get('pd') or {}
+
+    if page == 'clock':
+        call_state = telemetry.get('call_state') or ''
+        pending_sms = int(telemetry.get('pending_sms') or 0)
+        if call_state == 'incoming':
+            canvas.fill_rect(24, 52, canvas.width - 48, 120, green)
+            canvas.draw_centered(76, 'INCOMING CALL', scale=4, rgb=(10, 14, 12))
+            canvas.draw_centered(130, 'CHECK FRONT SCREEN', scale=2, rgb=(10, 14, 12))
+            hhmm = time.strftime('%H:%M', now_struct)
+            canvas.draw_centered(204, hhmm, scale=8, rgb=bright)
+            canvas.draw_centered(320, 'SWIPE TO SLEEP', scale=2, rgb=dim)
+            return
+
+        # Compact status badges row
+        badges = []
+        if call_state:
+            badges.append(('CALL', green))
+        if pending_sms > 0:
+            badges.append((f'SMS {pending_sms}', amber))
+        if cap is not None and cap <= 15 and (cur_ma or 0) <= 0:
+            badges.append(('LOW', amber))
+        if telemetry.get('quiet_active'):
+            badges.append(('DND', cyan))
+        if telemetry.get('wlan_ip'):
+            badges.append(('WIFI', green))
+        if telemetry.get('torch_on'):
+            badges.append(('TORCH', amber))
+        if telemetry.get('rtc_time') and len(badges) < 3:
+            badges.append(('RTC', cyan))
+        bx = 36
+        for label, color in badges[:4]:
+            canvas.draw_text(bx, 52, label, scale=2, rgb=color)
+            bx += canvas.text_width(label, scale=2) + 18
+
+        hhmm = time.strftime('%H:%M', now_struct)
+        date_s = time.strftime('%Y-%m-%d', now_struct)
+        canvas.draw_centered(96, hhmm, scale=11, rgb=bright)
+        canvas.draw_centered(196, date_s, scale=3, rgb=dim)
+
+        # Battery bar
+        bar_x, bar_y, bar_w, bar_h = 40, 260, canvas.width - 80, 34
+        canvas.fill_rect(bar_x, bar_y, bar_w, bar_h, (32, 34, 40))
+        if cap is not None:
+            pct = max(0, min(100, cap))
+            fill_w = ((bar_w - 6) * pct) // 100
+            bar_col = green if (cur_ma or 0) > 50 else (amber if pct <= 20 else accent)
+            if fill_w > 0:
+                canvas.fill_rect(bar_x + 3, bar_y + 3, fill_w, bar_h - 6, bar_col)
+            canvas.draw_centered(310, f'BAT {pct}%', scale=4, rgb=bright)
+
+        if cur_ma is not None and volt_mv is not None:
+            watts = abs(cur_ma * volt_mv) / 1_000_000.0
+            sign = '+' if cur_ma >= 0 else ''
+            canvas.draw_centered(360, f'{sign}{cur_ma}MA  {watts:.1f}W', scale=3,
+                                 rgb=green if cur_ma > 50 else dim)
+
+        if chg.get('usb_present'):
+            contract = pd.get('contract') if pd.get('active') else None
+            if contract:
+                v = contract['voltage_mv'] / 1000.0
+                a = contract['current_ma'] / 1000.0
+                label = f'PD {v:.0f}V {a:.1f}A'
+            elif typec.get('rp_ma', 0) >= 1500:
+                label = f"USB-C {typec['rp_ma'] / 1000.0:.1f}A"
+            else:
+                label = 'USB CHARGING'
+            canvas.draw_centered(406, label, scale=3, rgb=accent)
+        else:
+            canvas.draw_centered(406, 'NATIVE LINUX 7.2', scale=2, rgb=dim)
+
+        canvas.draw_centered(462, 'TAP NEXT  SWIPE OFF', scale=2, rgb=(90, 92, 102))
+        return
+
+    if page == 'power':
+        canvas.draw_centered(56, 'POWER STATUS', scale=4, rgb=accent)
+        lines = []
+        if cap is not None:
+            lines.append((f'BAT   {cap}%', bright))
+        if cur_ma is not None and volt_mv is not None:
+            w = abs(cur_ma * volt_mv) / 1_000_000.0
+            lines.append((f'IBAT  {cur_ma:+d}MA {w:.1f}W', green if cur_ma > 0 else amber))
+        elif cur_ma is not None:
+            lines.append((f'IBAT  {cur_ma:+d} MA', green if cur_ma > 0 else amber))
+        if volt_mv is not None:
+            lines.append((f'VBAT  {volt_mv / 1000.0:.2f} V', bright))
+        if adc.get('vbus_mv') is not None and adc.get('ibus_ma') is not None and chg.get('usb_present'):
+            pin_w = (float(adc['vbus_mv']) * float(adc['ibus_ma'])) / 1_000_000.0
+            lines.append((f"VBUS  {adc['vbus_mv'] / 1000.0:.2f}V {pin_w:.1f}W", bright))
+        elif adc.get('vbus_mv') is not None:
+            lines.append((f"VBUS  {adc['vbus_mv'] / 1000.0:.2f} V", bright))
+        if adc.get('ibus_ma') is not None:
+            lines.append((f"IBUS  {round(adc['ibus_ma'])} MA", bright))
+        if typec.get('rp_ma'):
+            lines.append((f"USBC  {typec['rp_ma'] / 1000.0:.1f}A {typec.get('orientation', '').upper()}", accent))
+        if telemetry.get('cpu_temp_c') is not None and telemetry.get('batt_temp_c') is not None:
+            lines.append((f"TEMP  C{telemetry['cpu_temp_c']:.0f} B{telemetry['batt_temp_c']:.0f} C", dim))
+        elif telemetry.get('cpu_temp_c') is not None:
+            lines.append((f"TCPU  {telemetry['cpu_temp_c']:.1f} C", dim))
+        elif adc.get('temp_jc_c') is not None:
+            lines.append((f"TPMIC {adc['temp_jc_c']:.1f} C", dim))
+        if telemetry.get('profile'):
+            lines.append((f"PROF  {telemetry['profile'].upper()}", cyan))
+        gpu_txt = 'GPU   ACTIVE' if telemetry.get('gpu_on') else ('GPU   SLEEP' if telemetry.get('gpu_idle_pm') else 'GPU   ON')
+        lines.append((gpu_txt, green if not telemetry.get('gpu_on') else dim))
+        if telemetry.get('charge_full_mah') and telemetry.get('cycle_count') is not None:
+            des = telemetry.get('charge_design_mah')
+            pct_h = f" {round(100 * telemetry['charge_full_mah'] / des)}%" if des else ''
+            lines.append((f"CYC   {telemetry['cycle_count']}{pct_h}", cyan))
+
+        y = 104
+        for text, color in lines[:9]:
+            canvas.draw_text(30, y, text, scale=3, rgb=color)
+            y += 38
+        canvas.draw_centered(464, 'TAP FOR TOOLS', scale=2, rgb=(90, 92, 102))
+        return
+
+    # page == 'tools'
+    canvas.draw_centered(56, 'QUICK TOOLS', scale=4, rgb=accent)
+    info = [
+        (f"WIFI  {telemetry.get('wlan_ip') or 'OFF'}", green if telemetry.get('wlan_ip') else dim),
+        (f"RTC   {telemetry.get('rtc_time') or 'N/A'}", cyan),
+        (f"UP    {telemetry.get('uptime') or '0M'}", dim),
+    ]
+    if telemetry.get('als_lux') is not None:
+        info.append((f"LIGHT {telemetry['als_lux']} LUX", amber))
+    elif telemetry.get('quiet_enabled'):
+        info.append(('DND   NIGHT ON', cyan))
+    y = 104
+    for text, color in info[:4]:
+        canvas.draw_text(30, y, text, scale=3, rgb=color)
+        y += 38
+
+    # Interactive Flashlight toggle button in bottom half (y >= TORCH_BTN_Y0)
+    torch_on = bool(telemetry.get('torch_on'))
+    btn_bg = (225, 165, 45) if torch_on else (36, 40, 48)
+    btn_fg = (12, 12, 14) if torch_on else bright
+    canvas.fill_rect(36, TORCH_BTN_Y0, canvas.width - 72, 136, btn_bg)
+    canvas.draw_centered(TORCH_BTN_Y0 + 36, 'TORCH ON' if torch_on else 'TORCH OFF', scale=4, rgb=btn_fg)
+    canvas.draw_centered(TORCH_BTN_Y0 + 92, 'TAP HERE TO TOGGLE', scale=2, rgb=btn_fg)
+    canvas.draw_centered(462, 'TAP TOP FOR NEXT', scale=2, rgb=(90, 92, 102))
+
+
+def find_drm_card():
+    cards = sorted(glob.glob(os.path.join(SYSFS_BASE, 'drm', 'card[0-9]*')))
+    for path in cards:
+        name = os.path.basename(path)
+        if '-' not in name:
+            return '/dev/dri/' + name
+    raise FileNotFoundError('titan2-rear-kms DRM card not found under ' + SYSFS_BASE)
+
+
+def find_touch_device():
+    for name_path in sorted(glob.glob('/sys/class/input/event*/device/name')):
+        if _read_text(name_path) == TOUCH_NAME:
+            ev = os.path.basename(os.path.dirname(os.path.dirname(name_path)))
+            return '/dev/input/' + ev
+    return None
+
+
+def find_touch_sleep_paths(driver_dir=TOUCH_DRIVER_DIR):
+    return sorted(glob.glob(os.path.join(driver_dir, '*', 'sleep')))
+
+
+def read_touch_sleep(driver_dir=TOUCH_DRIVER_DIR):
+    paths = find_touch_sleep_paths(driver_dir)
+    return _read_text(paths[0]) if paths else ''
+
+
+def set_touch_sleep(sleeping, driver_dir=TOUCH_DRIVER_DIR):
+    want = '1\n' if sleeping else '0\n'
+    wrote = False
+    for path in find_touch_sleep_paths(driver_dir):
+        try:
+            with open(path, 'w', encoding='utf-8') as stream:
+                stream.write(want)
+            wrote = True
+        except OSError:
+            pass
+    return wrote
+
+
+def set_sysfs(attr, value):
+    with open(os.path.join(SYSFS_BASE, attr), 'w') as stream:
+        stream.write(str(value) + '\n')
+
+
+class RearDisplay:
+    """Minimal DRM dumb-buffer display owner for titan2-rear-kms."""
+
+    def __init__(self, card_path):
+        self.card_path = card_path
+        self.fd = os.open(card_path, os.O_RDWR | os.O_CLOEXEC)
+        self.handle = None
+        self.fb_id = None
+        self.size = 0
+        self.pitch = 0
+        self.map = None
+        self.crtc_id = 0
+        self.conn_id = 0
+        self.mode_blob = b''
+        self._init_buffer()
+
+    def _init_buffer(self):
+        res = bytearray(64)
+        fcntl.ioctl(self.fd, DRM_IOCTL_MODE_GETRESOURCES, res)
+        n_fbs, n_crtcs, n_conns, n_encs = struct.unpack_from('<IIII', res, 32)
+        if n_crtcs < 1 or n_conns < 1:
+            raise OSError('rear DRM card has no CRTC or connector')
+        crtcs = (ctypes.c_uint32 * n_crtcs)()
+        conns = (ctypes.c_uint32 * n_conns)()
+        fbs = (ctypes.c_uint32 * max(1, n_fbs))()
+        encs = (ctypes.c_uint32 * max(1, n_encs))()
+        res = bytearray(64)
+        struct.pack_into('<QQQQIIII', res, 0,
+                         ctypes.addressof(fbs) if n_fbs else 0,
+                         ctypes.addressof(crtcs),
+                         ctypes.addressof(conns),
+                         ctypes.addressof(encs) if n_encs else 0,
+                         n_fbs, n_crtcs, n_conns, n_encs)
+        fcntl.ioctl(self.fd, DRM_IOCTL_MODE_GETRESOURCES, res)
+        self.crtc_id = crtcs[0]
+        self.conn_id = conns[0]
+
+        conn = bytearray(80)
+        struct.pack_into('<I', conn, 48, self.conn_id)
+        fcntl.ioctl(self.fd, DRM_IOCTL_MODE_GETCONNECTOR, conn)
+        n_modes = struct.unpack_from('<I', conn, 32)[0]
+        if n_modes < 1:
+            raise OSError('rear DRM connector reported no modes')
+        modes_buf = (ctypes.c_char * (68 * n_modes))()
+        conn = bytearray(80)
+        struct.pack_into('<Q', conn, 8, ctypes.addressof(modes_buf))
+        struct.pack_into('<I', conn, 32, n_modes)
+        struct.pack_into('<I', conn, 48, self.conn_id)
+        fcntl.ioctl(self.fd, DRM_IOCTL_MODE_GETCONNECTOR, conn)
+        self.mode_blob = bytes(modes_buf[:68])
+
+        create = bytearray(struct.pack('<IIIIIIQ', REAR_H, REAR_W, 32, 0, 0, 0, 0))
+        fcntl.ioctl(self.fd, DRM_IOCTL_MODE_CREATE_DUMB, create)
+        _, _, _, _, self.handle, self.pitch, self.size = struct.unpack('<IIIIIIQ', create)
+
+        addfb = bytearray(struct.pack('<IIIIIII', 0, REAR_W, REAR_H, self.pitch, 32, 24, self.handle))
+        fcntl.ioctl(self.fd, DRM_IOCTL_MODE_ADDFB, addfb)
+        self.fb_id = struct.unpack_from('<I', addfb, 0)[0]
+
+        map_req = bytearray(struct.pack('<IIQ', self.handle, 0, 0))
+        fcntl.ioctl(self.fd, DRM_IOCTL_MODE_MAP_DUMB, map_req)
+        offset = struct.unpack_from('<Q', map_req, 8)[0]
+        self.map = mmap.mmap(self.fd, self.size, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE, offset=offset)
+
+    def commit(self, canvas_bytes):
+        self.map.seek(0)
+        self.map.write(canvas_bytes)
+        if not getattr(self, '_mode_set', False):
+            conn_arr = (ctypes.c_uint32 * 1)(self.conn_id)
+            setcrtc = bytearray(104)
+            struct.pack_into('<QIIIIIII', setcrtc, 0,
+                             ctypes.addressof(conn_arr), 1, self.crtc_id, self.fb_id, 0, 0, 0, 1)
+            setcrtc[36:104] = self.mode_blob
+            fcntl.ioctl(self.fd, DRM_IOCTL_MODE_SETCRTC, setcrtc)
+            self._mode_set = True
+        else:
+            dirty = bytearray(struct.pack('<IIIIQ', self.fb_id, 0, 0, 0, 0))
+            fcntl.ioctl(self.fd, DRM_IOCTL_MODE_DIRTYFB, dirty)
+
+    def close(self):
+        if self.map is not None:
+            self.map.close()
+            self.map = None
+        if self.fb_id:
+            try:
+                fcntl.ioctl(self.fd, DRM_IOCTL_MODE_RMFB, bytearray(struct.pack('<I', self.fb_id)))
+            except OSError:
+                pass
+            self.fb_id = None
+        if self.handle:
+            try:
+                fcntl.ioctl(self.fd, DRM_IOCTL_MODE_DESTROY_DUMB, bytearray(struct.pack('<I', self.handle)))
+            except OSError:
+                pass
+            self.handle = None
+        if self.fd >= 0:
+            os.close(self.fd)
+            self.fd = -1
+
+
+class TouchTracker:
+    """Decode CST92xx evdev events into ('tap', x, y) or ('swipe', dx, dy)."""
+
+    def __init__(self):
+        self.down = False
+        self.x0 = None
+        self.y0 = None
+        self.x = 0
+        self.y = 0
+
+    def feed_events(self, events):
+        gestures = []
+        for ev_type, ev_code, ev_val in events:
+            if ev_type == 3:  # EV_ABS
+                if ev_code in (53, 0):  # ABS_MT_POSITION_X / ABS_X
+                    self.x = ev_val
+                    if self.down and self.x0 is None:
+                        self.x0 = ev_val
+                elif ev_code in (54, 1):  # ABS_MT_POSITION_Y / ABS_Y
+                    self.y = ev_val
+                    if self.down and self.y0 is None:
+                        self.y0 = ev_val
+                elif ev_code == 57:  # ABS_MT_TRACKING_ID
+                    if ev_val >= 0 and not self.down:
+                        self.down = True
+                        self.x0 = None
+                        self.y0 = None
+                    elif ev_val < 0 and self.down:
+                        gestures.append(self._finish())
+            elif ev_type == 1 and ev_code == 330:  # EV_KEY BTN_TOUCH
+                if ev_val == 1 and not self.down:
+                    self.down = True
+                    self.x0 = None
+                    self.y0 = None
+                elif ev_val == 0 and self.down:
+                    gestures.append(self._finish())
+        return gestures
+
+    def _finish(self):
+        self.down = False
+        sx = self.x0 if self.x0 is not None else self.x
+        sy = self.y0 if self.y0 is not None else self.y
+        dx = self.x - sx
+        dy = self.y - sy
+        self.x0 = self.y0 = None
+        if abs(dx) >= SWIPE_THRESHOLD or abs(dy) >= SWIPE_THRESHOLD:
+            return ('swipe', dx, dy)
+        return ('tap', self.x, self.y)
+
+
+def drain_touch_gestures(tfd, tracker):
+    events = []
+    while True:
+        r, _, _ = select.select([tfd], [], [], 0)
+        if not r:
+            break
+        raw = os.read(tfd, 24 * 32)
+        if not raw:
+            break
+        for off in range(0, len(raw) - (len(raw) % 24), 24):
+            _, _, ev_type, ev_code, ev_val = struct.unpack_from('<qqHHi', raw, off)
+            events.append((ev_type, ev_code, ev_val))
+    return tracker.feed_events(events)
+
+
+def _signal_daemon():
+    try:
+        pid = int(_read_text(PID_PATH))
+        os.kill(pid, signal.SIGUSR1)
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def _publish_state(cfg, awake, page_idx, phone_status=None):
+    ps = phone_status or {}
+    try:
+        _atomic_write_json(STATE_PATH, {
+            'enabled': cfg['enabled'],
+            'notify_wake': cfg.get('notify_wake', True),
+            'quiet_enabled': cfg.get('quiet_enabled', False),
+            'quiet_start': cfg.get('quiet_start', 23),
+            'quiet_end': cfg.get('quiet_end', 7),
+            'quiet_active': is_quiet_hour(cfg),
+            'awake': awake,
+            'brightness': cfg['brightness'],
+            'timeout_s': cfg['timeout_s'],
+            'page': PAGES[page_idx],
+            'call_state': ps.get('call_state', ''),
+            'pending_sms': int(ps.get('pending_sms', 0) or 0),
+            'panel': _read_text(os.path.join(SYSFS_BASE, 'panel')),
+            'frames': _read_text(os.path.join(SYSFS_BASE, 'frames')),
+            'touch_sleep': read_touch_sleep(),
+        })
+    except OSError:
+        pass
+
+
+def power_poll_interval(awake, cfg):
+    """Power-snapshot poll cadence: 5 s while awake, 15 s while dark (matches chargerd)."""
+    return ACTIVE_POWER_POLL_S if awake else DARK_POWER_POLL_S
+
+
+def run_daemon(timeout_s, brightness):
+    stop = [False]
+    reload_flag = [False]
+
+    def _stop(_sig, _frm):
+        stop[0] = True
+
+    def _reload(_sig, _frm):
+        reload_flag[0] = True
+
+    signal.signal(signal.SIGTERM, _stop)
+    signal.signal(signal.SIGINT, _stop)
+    signal.signal(signal.SIGUSR1, _reload)
+
+    # Self-pipe for signal wakeup: Python 3 (PEP 475) auto-retries select() on EINTR, so without
+    # set_wakeup_fd() SIGUSR1/SIGTERM would stall up to 5 s waiting for select() timeout.
+    sig_r, sig_w = os.pipe()
+    os.set_blocking(sig_r, False)
+    os.set_blocking(sig_w, False)
+    prev_wakeup_fd = signal.set_wakeup_fd(sig_w, warn_on_full_buffer=False)
+
+    with open(PID_PATH, 'w', encoding='utf-8') as stream:
+        stream.write(f'{os.getpid()}\n')
+
+    cfg = load_config(default_timeout=timeout_s, default_brightness=brightness)
+    card = find_drm_card()
+    disp = RearDisplay(card)
+    canvas = Canvas(REAR_W, REAR_H, pitch=disp.pitch)
+    touch_path = find_touch_device()
+    tfd = os.open(touch_path, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC) if touch_path else -1
+    tracker = TouchTracker()
+    phone_watcher = PhoneSignalWatcher()
+    phone_status = read_phone_status()
+    power_snap = read_power_snapshot()
+    last_power_poll = time.monotonic()
+
+    page_idx = PAGES.index(cfg['page']) if cfg['page'] in PAGES else 0
+    awake = bool(cfg['enabled'])
+    last_activity = time.monotonic()
+    last_draw = 0.0
+    touch_sleeping = None
+
+    def sync_touch_sleep():
+        nonlocal touch_sleeping
+        want = should_touch_sleep(cfg, awake)
+        if want != touch_sleeping:
+            set_touch_sleep(want)
+            touch_sleeping = want
+
+    try:
+        if awake:
+            set_sysfs('brightness', cfg['brightness'])
+            set_sysfs('panel', 'on')
+        else:
+            set_sysfs('panel', 'off')
+        sync_touch_sleep()
+        _publish_state(cfg, awake, page_idx, phone_status)
+
+        while not stop[0]:
+            if reload_flag[0]:
+                reload_flag[0] = False
+                cfg = load_config(default_timeout=timeout_s, default_brightness=brightness)
+                page_idx = PAGES.index(cfg['page']) if cfg['page'] in PAGES else page_idx
+                cmd = {}
+                if os.path.exists(CMD_PATH):
+                    try:
+                        with open(CMD_PATH, encoding='utf-8') as stream:
+                            cmd = json.load(stream)
+                        os.unlink(CMD_PATH)
+                    except (OSError, ValueError):
+                        pass
+                action = cmd.get('action')
+                if not cfg['enabled'] or action == 'sleep':
+                    if awake:
+                        set_sysfs('panel', 'off')
+                        awake = False
+                elif action == 'wake':
+                    set_sysfs('brightness', cfg['brightness'])
+                    set_sysfs('panel', 'on')
+                    awake = True
+                    last_activity = time.monotonic()
+                    last_draw = 0.0
+                elif awake:
+                    set_sysfs('brightness', cfg['brightness'])
+                    last_activity = time.monotonic()
+                    last_draw = 0.0
+                _publish_state(cfg, awake, page_idx, phone_status)
+
+            now = time.monotonic()
+            poll_s = power_poll_interval(awake, cfg)
+            if now - last_power_poll >= poll_s:
+                last_power_poll = now
+                new_snap = read_power_snapshot()
+                pevt = evaluate_power_event(power_snap, new_snap)
+                power_snap = new_snap
+                if should_wake_for_power_event(pevt, cfg):
+                    page_idx = PAGES.index('power') if pevt == 'charger_plugged' else 0
+                    set_sysfs('brightness', cfg['brightness'])
+                    set_sysfs('panel', 'on')
+                    awake = True
+                    last_activity = now
+                    last_draw = 0.0
+                    _publish_state(cfg, awake, page_idx, phone_status)
+            if awake and phone_status.get('call_state') == 'incoming':
+                last_activity = now
+            if awake and (now - last_draw >= 2.0):
+                cur_page = PAGES[page_idx]
+                tel = read_telemetry(phone_status, include_als=(cur_page == 'tools'), cfg=cfg)
+                render_page(canvas, cur_page, tel)
+                disp.commit(canvas.buf)
+                last_draw = now
+                _publish_state(cfg, awake, page_idx, phone_status)
+            if awake and cfg['timeout_s'] > 0 and (now - last_activity >= cfg['timeout_s']):
+                set_sysfs('panel', 'off')
+                awake = False
+                sync_touch_sleep()
+                _publish_state(cfg, awake, page_idx, phone_status)
+
+            sync_touch_sleep()
+            poll_s = power_poll_interval(awake, cfg)
+            wait = 1.0 if awake else max(0.2, poll_s - (time.monotonic() - last_power_poll))
+            watch_fds = [fd for fd in (sig_r, tfd, phone_watcher.fd) if fd >= 0]
+            if watch_fds:
+                try:
+                    r, _, _ = select.select(watch_fds, [], [], wait)
+                except InterruptedError:
+                    continue
+                if sig_r in r:
+                    try:
+                        os.read(sig_r, 64)
+                    except OSError:
+                        pass
+                if phone_watcher.fd >= 0 and phone_watcher.fd in r:
+                    if phone_watcher.drain_changed():
+                        new_status = read_phone_status()
+                        alert = evaluate_phone_alert(phone_status, new_status)
+                        phone_status = new_status
+                        if should_wake_for_alert(alert, cfg):
+                            page_idx = 0  # Switch to clock page with call/SMS alert
+                            set_sysfs('brightness', cfg['brightness'])
+                            set_sysfs('panel', 'on')
+                            awake = True
+                            sync_touch_sleep()
+                            last_activity = time.monotonic()
+                            last_draw = 0.0
+                        elif awake:
+                            last_draw = 0.0
+                        _publish_state(cfg, awake, page_idx, phone_status)
+                if tfd >= 0 and tfd in r:
+                    for kind, a, b in drain_touch_gestures(tfd, tracker):
+                        if not cfg['enabled']:
+                            continue
+                        if not awake:
+                            if kind == 'tap':
+                                set_sysfs('brightness', cfg['brightness'])
+                                set_sysfs('panel', 'on')
+                                awake = True
+                                last_activity = time.monotonic()
+                                last_draw = 0.0
+                        elif kind == 'swipe':
+                            set_sysfs('panel', 'off')
+                            awake = False
+                        elif kind == 'tap':
+                            if PAGES[page_idx] == 'tools' and b >= TORCH_BTN_Y0:
+                                toggle_torch()
+                            else:
+                                page_idx = (page_idx + 1) % len(PAGES)
+                            last_activity = time.monotonic()
+                            last_draw = 0.0
+                    sync_touch_sleep()
+                    _publish_state(cfg, awake, page_idx, phone_status)
+            else:
+                time.sleep(wait)
+    finally:
+        signal.set_wakeup_fd(prev_wakeup_fd)
+        for sfd in (sig_r, sig_w):
+            try:
+                os.close(sfd)
+            except OSError:
+                pass
+        phone_watcher.close()
+        if tfd >= 0:
+            os.close(tfd)
+        try:
+            set_sysfs('panel', 'off')
+        except OSError:
+            pass
+        set_touch_sleep(False)
+        try:
+            os.unlink(PID_PATH)
+        except OSError:
+            pass
+        disp.close()
+
+
+def cmd_ctl(args):
+    cfg = load_config()
+    if args.action == 'status':
+        state = {}
+        try:
+            with open(STATE_PATH, encoding='utf-8') as stream:
+                state = json.load(stream)
+        except (OSError, ValueError):
+            pass
+        out = {
+            **cfg,
+            'quiet_active': is_quiet_hour(cfg),
+            'awake': state.get('awake', _read_text(os.path.join(SYSFS_BASE, 'panel')) == 'on'),
+            'panel': _read_text(os.path.join(SYSFS_BASE, 'panel')),
+            'frames': _read_text(os.path.join(SYSFS_BASE, 'frames')),
+            'page': state.get('page', cfg['page']),
+            'touch': find_touch_device(),
+            'touch_sleep': read_touch_sleep(),
+        }
+        print(json.dumps(out, sort_keys=True))
+        return 0
+    if args.action == 'wake':
+        cfg['enabled'] = True
+        save_config(cfg)
+        _atomic_write_json(CMD_PATH, {'action': 'wake'})
+        _signal_daemon()
+        return 0
+    if args.action == 'sleep':
+        _atomic_write_json(CMD_PATH, {'action': 'sleep'})
+        if not _signal_daemon():
+            set_sysfs('panel', 'off')
+        return 0
+    if args.action == 'set':
+        visual_change = False
+        if args.enabled is not None:
+            cfg['enabled'] = args.enabled == 1
+            visual_change = True
+        if args.brightness is not None:
+            cfg['brightness'] = max(20, min(255, args.brightness))
+            visual_change = True
+        if args.timeout is not None:
+            cfg['timeout_s'] = max(0, min(300, args.timeout))
+            visual_change = True
+        if args.page is not None:
+            cfg['page'] = args.page
+            visual_change = True
+        if args.notify_wake is not None:
+            cfg['notify_wake'] = args.notify_wake == 1
+        if args.quiet is not None:
+            cfg['quiet_enabled'] = args.quiet == 1
+        if args.quiet_start is not None:
+            cfg['quiet_start'] = max(0, min(23, args.quiet_start))
+        if args.quiet_end is not None:
+            cfg['quiet_end'] = max(0, min(23, args.quiet_end))
+        save_config(cfg)
+        if not cfg['enabled']:
+            action = 'sleep'
+        elif visual_change:
+            action = 'wake'
+        else:
+            action = 'reload'
+        _atomic_write_json(CMD_PATH, {'action': action})
+        _signal_daemon()
+        print(json.dumps(cfg, sort_keys=True))
+        return 0
+    return 2
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest='cmd', required=True)
+    sub.add_parser('status')
+    sub.add_parser('off')
+    draw_p = sub.add_parser('draw')
+    draw_p.add_argument('--page', choices=PAGES, default='clock')
+    draw_p.add_argument('--brightness', type=int, default=180)
+    daemon_p = sub.add_parser('daemon')
+    daemon_p.add_argument('--timeout', type=int, default=15)
+    daemon_p.add_argument('--brightness', type=int, default=180)
+    ctl_p = sub.add_parser('ctl')
+    ctl_p.add_argument('action', choices=('status', 'wake', 'sleep', 'set'))
+    ctl_p.add_argument('--enabled', type=int, choices=(0, 1))
+    ctl_p.add_argument('--brightness', type=int)
+    ctl_p.add_argument('--timeout', type=int)
+    ctl_p.add_argument('--page', choices=PAGES)
+    ctl_p.add_argument('--notify-wake', type=int, choices=(0, 1))
+    ctl_p.add_argument('--quiet', type=int, choices=(0, 1))
+    ctl_p.add_argument('--quiet-start', type=int)
+    ctl_p.add_argument('--quiet-end', type=int)
+    args = parser.parse_args(argv)
+
+    if args.cmd == 'status':
+        out = {
+            'card': None,
+            'touch': find_touch_device(),
+            'touch_sleep': read_touch_sleep(),
+            'panel': _read_text(os.path.join(SYSFS_BASE, 'panel')),
+            'brightness': _read_text(os.path.join(SYSFS_BASE, 'brightness')),
+            'frames': _read_text(os.path.join(SYSFS_BASE, 'frames')),
+            'config': load_config(),
+            'telemetry': read_telemetry(),
+        }
+        try:
+            out['card'] = find_drm_card()
+        except FileNotFoundError:
+            pass
+        print(json.dumps(out, sort_keys=True))
+        return 0
+    if args.cmd == 'off':
+        set_sysfs('panel', 'off')
+        return 0
+    if args.cmd == 'ctl':
+        return cmd_ctl(args)
+    if args.cmd == 'draw':
+        card = find_drm_card()
+        disp = RearDisplay(card)
+        try:
+            set_sysfs('brightness', max(0, min(255, args.brightness)))
+            set_sysfs('panel', 'on')
+            canvas = Canvas(REAR_W, REAR_H, pitch=disp.pitch)
+            render_page(canvas, args.page, read_telemetry())
+            disp.commit(canvas.buf)
+        finally:
+            disp.close()
+        return 0
+    if args.cmd == 'daemon':
+        run_daemon(args.timeout, max(0, min(255, args.brightness)))
+        return 0
+    return 2
+
+
+if __name__ == '__main__':
+    sys.exit(main())

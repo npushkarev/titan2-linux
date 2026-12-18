@@ -1,0 +1,54 @@
+#!/bin/bash
+# Loads the sound modules for the running kernel. A load that hangs or panics the phone must not do so on every later
+# boot: a mark left over from the last boot keeps sound off once, so the phone stays usable for a look.
+#
+# They load once per boot. The driver's suspend closes gates that a second probe would read through, and unloading
+# has not been made safe.
+set -u
+modules=/var/lib/titan2-native-dev/$(uname -r)/work/titan2-audio
+mark=/var/lib/titan2-audio/load-pending
+[ -e /sys/module/snd ] && exit 0
+if [ -e "$mark" ]; then
+	rm -f "$mark"
+	sync
+	echo "The last load of the sound modules did not finish, so sound stays off on this boot." >&2
+	exit 1
+fi
+: > "$mark"
+sync
+# The audio block's clock bank has no driver in this kernel, and its device waits for one.
+devices=/sys/bus/platform/devices
+if [ ! -e "$devices/11050000.syscon/driver" ]; then
+	echo titan2-supplier-stub > "$devices/11050000.syscon/driver_override"
+	echo 11050000.syscon > /sys/bus/platform/drivers/titan2-supplier-stub/bind
+fi
+for module in soundcore snd snd-timer snd-pcm snd-soc-core mtk-afe-external snd-soc-mtk-common snd-soc-mt6878-afe \
+	t2-mt6369-pmif snd-soc-mt6369 mtk-sp-spk-amp; do
+	insmod "$modules/$module.ko" || {
+		echo "could not load $module" >&2
+		exit 1
+	}
+done
+# The amp must come before the machine driver, which does not retry. Without it the card still comes up, on dummy
+# speaker links, with the earpiece and the microphone as they were.
+# The amp runs with its volume held at 896 of 1023 (about -1 dB): start_volume sets where it begins and max_volume is the
+# most that any mixer setting can send to the chip.
+insmod "$modules/snd-soc-t2-fs19.ko" amp_enable=1 start_volume=1023 max_volume=1023 || echo "no speaker amp: the card comes up without it" >&2
+insmod "$modules/mt6878-mt6369.ko" || {
+	echo "could not load mt6878-mt6369" >&2
+	exit 1
+}
+# Linux 7.2 refuses to open a PCM with no connected back end, and PipeWire opens both the speaker
+# (Playback_1, hw:0,0) and the main microphone (Capture_3, hw:0,15) when the session starts, long
+# before the modem and titan2-modem-audio are up. Same list as MEDIA_ROUTE there. DAPM powers each
+# path only while its PCM is open.
+for control in \
+	'I2SOUT4_CH1 DL0_CH1=1' 'I2SOUT4_CH2 DL0_CH2=1' 'I2SOUT4_HD_Mux=Low_Jitter' \
+	'SPK1 FSAMP Scene=MUSIC' 'SPK1 FSAMP DAC_Port Switch=1' \
+	'UL0_CH1 ADDA_UL_CH1=1' 'UL0_CH2 ADDA_UL_CH1=1' \
+	'MISO0_MUX=UL1_CH1' 'MISO1_MUX=UL1_CH1' \
+	'ADC_L_Mux=Left Preamplifier' 'PGA_L_Mux=AIN0' 'PGA1 Volume=3'; do
+	amixer -q -c0 cset "name='${control%=*}'" "${control##*=}" || echo "could not set ${control%=*}" >&2
+done
+rm -f "$mark"
+sync

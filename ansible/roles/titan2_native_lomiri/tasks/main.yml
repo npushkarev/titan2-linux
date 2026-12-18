@@ -1,0 +1,49 @@
+---
+- name: Refuse any other device
+  ansible.builtin.assert:
+    that:
+      - native_expected_serial is match('^TITAN2[0-9A-Za-z]+$')
+      - native_identity_command is string
+  tags: [always]
+- name: Check device identity
+  ansible.builtin.raw: "{{ native_identity_command }}"
+  register: native_lomiri_identity
+  changed_when: false
+  failed_when: >-
+    native_lomiri_identity.rc != 0 or
+    'NATIVE_RAM_SSH_IDENTITY_OK' not in native_lomiri_identity.stdout
+  tags: [always]
+- name: Refuse to start without a screen device
+  when: not (native_lomiri_stop | default(false) | bool)
+  ansible.builtin.raw: test -e /dev/dri/card0
+  changed_when: false
+- name: Select the software renderer only for an explicit test
+  when: not (native_lomiri_stop | default(false) | bool)
+  ansible.builtin.file:
+    path: /etc/titan2-native/no-gpu
+    state: "{{ (native_lomiri_software | default(false) | bool) | ternary('touch', 'absent') }}"
+    mode: '0644'
+- name: Install only the stop helper for a graphics diagnostic
+  when: native_lomiri_stop | default(false) | bool
+  ansible.builtin.copy:
+    src: start-lomiri
+    dest: /usr/local/libexec/titan2-native/start-lomiri
+    mode: '0755'
+- name: Install the session programs
+  when: not (native_lomiri_stop | default(false) | bool)
+  ansible.builtin.include_tasks: install.yml
+  tags: [always]
+- name: Stop Lomiri for a graphics diagnostic
+  when: native_lomiri_stop | default(false) | bool
+  ansible.builtin.command:
+    argv: [/usr/local/libexec/titan2-native/start-lomiri]
+  environment:
+    TITAN2_STOP_ONLY: '1'
+  changed_when: true
+- name: Start Lomiri
+  when: not (native_lomiri_stop | default(false) | bool)
+  ansible.builtin.command:
+    argv: [/usr/local/libexec/titan2-native/start-lomiri]
+  environment:
+    TITAN2_WESTON_TRACE: "{{ (native_lomiri_weston_trace | default(false) | bool) | ternary('1', '0') }}"
+  changed_when: true

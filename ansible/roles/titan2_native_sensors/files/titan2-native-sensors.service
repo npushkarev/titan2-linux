@@ -1,0 +1,10 @@
+[Unit]
+Description=Titan 2 MT6878 SCP SensorHub IIO driver
+DefaultDependencies=no
+After=titan2-native-bringup.service
+Before=iio-sensor-proxy.service titan2-native-lomiri.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/libexec/titan2-native/titan2-sensors-load

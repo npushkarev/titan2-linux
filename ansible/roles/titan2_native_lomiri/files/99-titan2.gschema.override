@@ -1,0 +1,6 @@
+[org.ayatana.indicator.power]
+show-percentage=true
+
+# Lomiri stops touch apps behind the lock screen, and a job in the terminal must keep running.
+[com.canonical.qtmir]
+lifecycle-exempt-appids=['music.ubports', 'lomiri-terminal-app']

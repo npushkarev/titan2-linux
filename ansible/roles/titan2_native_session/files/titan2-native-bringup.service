@@ -1,0 +1,14 @@
+[Unit]
+DefaultDependencies=no
+Conflicts=shutdown.target
+Before=shutdown.target
+Description=Titan 2 CPU cores, keyboard and screen modules
+After=systemd-udevd.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/libexec/titan2-native/bringup 1 2 3
+# An orderly reboot is not a failed bringup.
+ExecStop=/usr/bin/rm -f /var/lib/titan2-native/bringup-pending
+TimeoutStartSec=60

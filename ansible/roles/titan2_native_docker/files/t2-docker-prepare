@@ -1,0 +1,21 @@
+#!/bin/sh
+# Loads what R89 lacks before containerd and dockerd start, and limits every container's device access.
+# R89 has CONFIG_STATIC_USERMODEHELPER_PATH="", so the kernel never calls modprobe: each module is loaded here by path.
+set -eu
+D="/var/lib/titan2-native-dev/$(uname -r)/docker"
+[ -d "$D" ] || D=/var/lib/titan2-native-dev/docker
+for m in overlay t2_mqueue_stub llc stp bridge veth tun; do
+	n=$(echo "$m" | tr - _)
+	grep -q "^$n " /proc/modules || insmod "$D/$m.ko"
+done
+[ -e /dev/net/tun ] && chmod 666 /dev/net/tun
+# No bpf(2) means no per-container device filter. A cgroup v1 devices hierarchy beside systemd's cgroup2 replaces it:
+# containerd runs inside this group, and every shim, runc and container inherits the list.
+G=/run/t2-devcg
+mkdir -p "$G"
+mountpoint -q "$G" || mount -t cgroup -o devices t2devices "$G"
+mkdir -p "$G/containers"
+echo a > "$G/containers/devices.deny"
+for r in 'c 1:3 rwm' 'c 1:5 rwm' 'c 1:7 rwm' 'c 1:8 rwm' 'c 1:9 rwm' 'c 5:0 rwm' 'c 5:1 rwm' 'c 5:2 rwm' 'c 136:* rwm' 'c 10:200 rwm' 'c 10:229 rwm'; do
+	echo "$r" > "$G/containers/devices.allow"
+done

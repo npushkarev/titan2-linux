@@ -1,0 +1,32 @@
+#!/bin/bash
+# A recovery copy of the modem's partitions, kept on the phone only and readable by root only. The owner
+# never writes to these partitions, and this copy is there in case anything else ever does. It leaves a
+# copy it already made alone and prints sizes and yes or no, nothing more.
+set -u
+umask 077
+recovery=/var/lib/titan2-modem/recovery
+mkdir -p "$recovery"
+chmod 700 /var/lib/titan2-modem "$recovery"
+for part in nvdata nvcfg nvram proinfo protect1 protect2; do
+	device=/dev/disk/by-partlabel/$part
+	if [ -e "$recovery/$part.img" ]; then
+		echo "$part: copy already there"
+		continue
+	fi
+	dd if="$device" of="$recovery/$part.img.part" bs=1M status=none || {
+		echo "$part: copy failed"
+		rm -f "${recovery:?}/${part:?}.img.part"
+		exit 1
+	}
+	wanted=$(sha256sum < "$device" | cut -d" " -f1)
+	made=$(sha256sum < "$recovery/$part.img.part" | cut -d" " -f1)
+	if [ "$wanted" != "$made" ]; then
+		echo "$part: the copy differs from the partition"
+		rm -f "${recovery:?}/${part:?}.img.part"
+		exit 1
+	fi
+	mv "$recovery/$part.img.part" "$recovery/$part.img"
+	echo "$made  $part.img" >> "$recovery/SHA256SUMS"
+	echo "$part: $(stat -c %s "$recovery/$part.img") bytes, matches the partition"
+done
+chmod 600 "$recovery"/*

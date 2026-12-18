@@ -1,0 +1,912 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""Calls, SMS and USSD for the desktop session, over a MIPC channel of its own.
+
+The modem asks one registered client before it lets an incoming call ring, and hands that client each received SMS.
+This is that client, the way stock's libmtkmipc-ril.so is. It serves the session on the system bus. Numbers and
+message text go to the session and to private storage until the session has them, never to the log: the log holds
+states and counts. IMEI, IMSI and ICCID are not asked for here."""
+import calendar
+import fcntl
+import json
+import os
+import re
+import select
+import struct
+import sys
+import time
+
+PORT = '/dev/ttyCMIPC2'
+AT_PORT = '/dev/ttyC0'
+AT_LOCK = '/run/titan2-modem/at.lock'
+READY_STATE = '/sys/kernel/ccci/boot'
+RADIO_DONE = '/run/titan2-modem/radio-done'
+# While this exists the call's sound goes to the loudspeaker. titan2-modem-audio reads it; it lives here because the app's
+# user cannot write in /run.
+SPEAKER_FLAG = '/run/titan2-audio-speaker'
+INBOX = '/var/lib/titan2-modem/sms'
+BUS_NAME = 'org.titan2.Phone'
+OBJECT_PATH = '/org/titan2/Phone'
+INTERFACE = 'org.titan2.Phone'
+MAGIC = 0x24541984
+HEADER = 16
+ALL_STACKS = 0xff
+DEFAULT_STACK = 2
+REQUEST_SECONDS = 30
+USSD_SECONDS = 45
+SMS_SECONDS = 120
+PART_HOURS = 24
+NUMBER = re.compile(r'\+?[0-9*#]{1,40}')
+OPEN_REQ, OPEN_CNF = 0x0301, 0x0302
+TEST_REQ, TEST_CNF = 0x0305, 0x0306
+REGISTER_IND_REQ, REGISTER_IND_CNF = 0x0307, 0x0308
+REGISTER_CMD_REQ, REGISTER_CMD_CNF = 0x030b, 0x030c
+NITZ_REQ, NITZ_CNF = 0x041d, 0x041e
+SMS_SEND_REQ, SMS_SEND_CNF = 0x0605, 0x0606
+USSD_REQ, USSD_CNF = 0x0701, 0x0702
+USSD_CANCEL_REQ, USSD_CANCEL_CNF = 0x0703, 0x0704
+DIAL_REQ, DIAL_CNF = 0x0901, 0x0902
+HANGUP_REQ, HANGUP_CNF = 0x0905, 0x0906
+ANSWER_REQ, ANSWER_CNF = 0x0907, 0x0908
+USSD_IND, CALL_STATUS_IND, CALL_CRSS_IND = 0x4701, 0x4901, 0x490a
+SMS_NEW_CMD, SMS_NEW_RSP = 0x8601, 0x8602
+SMS_REPORT_CMD, SMS_REPORT_RSP = 0x8603, 0x8604
+CALL_APPROVE_CMD, CALL_APPROVE_RSP = 0x8901, 0x8902
+INDICATIONS = (USSD_IND, CALL_STATUS_IND, CALL_CRSS_IND)
+COMMANDS = (CALL_APPROVE_CMD, SMS_NEW_CMD, SMS_REPORT_CMD)
+USSD_FURTHER_ACTION = 1
+SMS_MEMORY_FULL = 0xd3
+# What a call status message says, as +ECPI numbers them.
+MSG_SETUP, MSG_ALERT, MSG_PROCEEDING, MSG_CONNECTED = 0, 2, 3, 6
+MSG_ALL_ENDED, MSG_ASSIGNED, MSG_HELD, MSG_ACTIVE, MSG_ENDED = 129, 130, 131, 132, 133
+CALL_STATE = {MSG_SETUP: 'incoming', MSG_ASSIGNED: 'dialing', MSG_PROCEEDING: 'dialing', MSG_ALERT: 'alerting',
+              MSG_CONNECTED: 'active', MSG_ACTIVE: 'active', MSG_HELD: 'held'}
+INTERNATIONAL = 145
+CLOCK_CHECK_SECONDS = 60
+CLOCK_RECHECK_SECONDS = 1800
+CLOCK_TOLERANCE = 5
+
+
+def log(text):
+    print(text, flush=True)
+
+
+def tlv(kind, value):
+    block = struct.pack('<HH', kind, len(value)) + value
+    return block + bytes(-len(block) & 7)
+
+
+def u32(value):
+    return struct.pack('<I', value)
+
+
+def frame(message, stack, transaction, payload=b''):
+    return struct.pack('<IIBBHHH', MAGIC, 0, stack, 0, message, transaction, len(payload)) + payload
+
+
+def parse_tlvs(payload):
+    found = {}
+    offset = 0
+    while offset + 4 <= len(payload):
+        kind, length = struct.unpack_from('<HH', payload, offset)
+        if offset + 4 + length > len(payload):
+            break
+        found.setdefault(kind, payload[offset + 4:offset + 4 + length])
+        offset += (4 + length + 7) & ~7
+    return found
+
+
+def pop_frame(buffer):
+    """The next whole frame in the stream and what is left after it, or None and the stream so far."""
+    start = buffer.find(struct.pack('<I', MAGIC))
+    if start < 0:
+        return None, buffer[-3:]
+    buffer = buffer[start:]
+    if len(buffer) < HEADER:
+        return None, buffer
+    length = struct.unpack_from('<H', buffer, 14)[0]
+    if len(buffer) < HEADER + length:
+        return None, buffer
+    message, transaction = struct.unpack_from('<HH', buffer, 10)
+    return (message, buffer[8], transaction, buffer[HEADER:HEADER + length]), buffer[HEADER + length:]
+
+
+def number_of(tlvs, kind):
+    value = tlvs.get(kind)
+    if not value:
+        return 0
+    return int.from_bytes(value[:4], 'little')
+
+
+def text_of(value):
+    return (value or b'').split(b'\0', 1)[0].decode('utf-8', 'replace')
+
+
+def with_plus(number, kind):
+    return '+' + number if kind == INTERNATIONAL and number and not number.startswith('+') else number
+
+
+def time_from_network(value):
+    """The network's time as the modem keeps it: six little-endian 32-bit fields from the year to the second, in UTC."""
+    if len(value) < 24:
+        return None
+    year, month, day, hour, minute, second = struct.unpack_from('<6i', value)
+    if not (2024 <= year <= 2100 and 1 <= month <= 12 and 1 <= day <= 31 and 0 <= hour < 24 and 0 <= minute < 60 and 0 <= second < 62):
+        return None
+    return calendar.timegm((year, month, day, hour, minute, second, 0, 0, 0))
+
+
+def pdu_from_new_sms(value):
+    """A received SMS is a record with the whole PDU at offset 8 and the length of its TPDU at offset 2."""
+    if len(value) < 10:
+        raise ValueError('a short record')
+    end = 8 + 1 + value[8] + value[2]
+    if end > len(value):
+        raise ValueError('a short record')
+    return value[8:end]
+
+
+GSM7_BASIC = ('@£$¥èéùìòÇ\nØø\rÅåΔ_ΦΓΛΩΠΨΣΘΞ\x1bÆæßÉ !"#¤%&\'()*+,-./0123456789:;<=>?'
+              '¡ABCDEFGHIJKLMNOPQRSTUVWXYZÄÖÑÜ§¿abcdefghijklmnopqrstuvwxyzäöñüà')
+GSM7_EXTENDED = {0x0a: '\f', 0x14: '^', 0x28: '{', 0x29: '}', 0x2f: '\\', 0x3c: '[', 0x3d: '~', 0x3e: ']', 0x40: '|', 0x65: '€'}
+GSM7_ENCODE = {c: bytes([i]) for i, c in enumerate(GSM7_BASIC) if c != '\x1b'}
+GSM7_ENCODE.update({c: bytes([0x1b, i]) for i, c in GSM7_EXTENDED.items()})
+
+
+def unpack_septets(data, count, skip_bits=0):
+    """Septets from packed octets, starting skip_bits into the data."""
+    out = bytearray()
+    bits = int.from_bytes(data, 'little')
+    for n in range(count):
+        out.append((bits >> (skip_bits + 7 * n)) & 0x7f)
+    return bytes(out)
+
+
+def pack_septets(septets, fill_bits=0):
+    bits = 0
+    for n, value in enumerate(septets):
+        bits |= value << (fill_bits + 7 * n)
+    total = fill_bits + 7 * len(septets)
+    return bits.to_bytes((total + 7) // 8, 'little')
+
+
+def gsm7_text(septets):
+    out, escape = [], False
+    for value in septets:
+        if escape:
+            out.append(GSM7_EXTENDED.get(value, GSM7_BASIC[value]))
+            escape = False
+        elif value == 0x1b:
+            escape = True
+        else:
+            out.append(GSM7_BASIC[value])
+    return ''.join(out)
+
+
+def gsm7_septets(text):
+    """The text as septets, or None when something in it has no place in the GSM alphabet."""
+    out = bytearray()
+    for char in text:
+        code = GSM7_ENCODE.get(char)
+        if code is None:
+            return None
+        out += code
+    return bytes(out)
+
+
+def semi_octets(data):
+    digits = []
+    for byte in data:
+        digits.append('0123456789*#abc'[byte & 0xf] if byte & 0xf != 0xf else '')
+        high = byte >> 4
+        digits.append('0123456789*#abc'[high] if high != 0xf else '')
+    return ''.join(digits)
+
+
+def address_from_pdu(length, kind, data):
+    if kind & 0x70 == 0x50:                    # alphanumeric: packed GSM text, as for a sender called by name
+        return gsm7_text(unpack_septets(data, length * 4 // 7))
+    number = semi_octets(data)[:length]
+    return ('+' if kind & 0x70 == 0x10 else '') + number
+
+
+def time_from_pdu(data):
+    """A service centre time as ISO 8601. Each field is two swapped decimal digits; the zone counts quarter hours."""
+    d = semi_octets(data[:6])
+    if not d.isdigit() or len(d) != 12:
+        return ''
+    zone_digits = ((data[6] & 0x07) * 10) + (data[6] >> 4)
+    sign = '-' if data[6] & 0x08 else '+'
+    return '20%s-%s-%sT%s:%s:%s%s%02d:%02d' % (d[0:2], d[2:4], d[4:6], d[6:8], d[8:10], d[10:12], sign,
+                                               zone_digits // 4, zone_digits % 4 * 15)
+
+
+def alphabet_of(dcs):
+    """0 for the GSM alphabet, 1 for eight-bit or compressed data, 2 for UCS-2, from the data coding scheme."""
+    group = dcs >> 4
+    if group < 0x8:
+        if dcs & 0x20:
+            return 1
+        kind = (dcs >> 2) & 3
+        return 0 if kind == 3 else kind
+    if group == 0xe:
+        return 2
+    if group == 0xf:
+        return 1 if dcs & 0x04 else 0
+    return 0
+
+
+def decode_deliver(pdu_hex):
+    """One received SMS-DELIVER: sender, time, text and, for a part of a long message, (reference, total, number).
+    Raises ValueError when this is not a message this phone can read."""
+    try:
+        b = bytes.fromhex(pdu_hex)
+        i = 1 + b[0]
+        first = b[i]
+        i += 1
+        if first & 0x03 != 0:
+            raise ValueError('not a delivered message')
+        digits, kind = b[i], b[i + 1]
+        i += 2
+        octets = (digits + 1) // 2
+        sender = address_from_pdu(digits, kind, b[i:i + octets])
+        i += octets
+        dcs = b[i + 1]
+        sent = time_from_pdu(b[i + 2:i + 9])
+        i += 9
+        length = b[i]
+        data = b[i + 1:]
+    except IndexError:
+        raise ValueError('a short message') from None
+    alphabet = alphabet_of(dcs)
+    part = None
+    header_octets = 0
+    if first & 0x40:
+        header_octets = 1 + data[0]
+        header = data[1:header_octets]
+        at = 0
+        while at + 1 < len(header):
+            kind_ie, size = header[at], header[at + 1]
+            value = header[at + 2:at + 2 + size]
+            if kind_ie == 0x00 and size == 3:
+                part = (value[0], value[1], value[2])
+            elif kind_ie == 0x08 and size == 4:
+                part = ((value[0] << 8) | value[1], value[2], value[3])
+            at += 2 + size
+    if alphabet == 0:
+        skip_bits = 0
+        if header_octets:
+            skip_septets = (header_octets * 8 + 6) // 7
+            skip_bits = skip_septets * 7
+            length -= skip_septets
+        text = gsm7_text(unpack_septets(data, length, skip_bits))
+    elif alphabet == 2:
+        text = data[header_octets:length].decode('utf-16-be', 'replace')
+    else:
+        text = None                            # a settings push or an MMS notice, nothing a person reads
+    return {'sender': sender, 'sent': sent, 'text': text, 'part': part}
+
+
+def destination_field(number):
+    international = number.startswith('+')
+    digits = number.lstrip('+')
+    swapped = (digits + ('F' if len(digits) % 2 else ''))
+    pairs = ''.join(swapped[i + 1] + swapped[i] for i in range(0, len(swapped), 2))
+    return bytes([len(digits), 0x91 if international else 0x81]) + bytes.fromhex(pairs)
+
+
+def split_ucs2(text, size):
+    """Pieces of at most size UTF-16 units, never cutting a surrogate pair."""
+    pieces, current, used = [], [], 0
+    for char in text:
+        units = 2 if ord(char) > 0xffff else 1
+        if used + units > size:
+            pieces.append(''.join(current))
+            current, used = [], 0
+        current.append(char)
+        used += units
+    if current:
+        pieces.append(''.join(current))
+    return pieces
+
+
+def split_septets(text, size):
+    """Pieces of at most size septets, never cutting an escape from what it escapes."""
+    pieces, current, used = [], [], 0
+    for char in text:
+        units = len(GSM7_ENCODE[char])
+        if used + units > size:
+            pieces.append(''.join(current))
+            current, used = [], 0
+        current.append(char)
+        used += units
+    if current:
+        pieces.append(''.join(current))
+    return pieces
+
+
+def encode_submit(number, text, reference=0):
+    """The PDUs for one message, each with the octet count +CMGS wants, which leaves out the empty centre field."""
+    if not re.fullmatch(r'\+?[0-9*#]{1,20}', number):
+        raise ValueError('not a phone number')
+    if not text:
+        raise ValueError('an empty message')
+    septets = gsm7_septets(text)
+    gsm = septets is not None
+    if gsm:
+        pieces = [text] if len(septets) <= 160 else split_septets(text, 153)
+    else:
+        units = len(text.encode('utf-16-be')) // 2
+        pieces = [text] if units <= 70 else split_ucs2(text, 67)
+    if len(pieces) > 255:
+        raise ValueError('a message too long to send')
+    out = []
+    for index, piece in enumerate(pieces):
+        header = b''
+        if len(pieces) > 1:
+            header = bytes([5, 0x00, 3, reference & 0xff, len(pieces), index + 1])
+        if gsm:
+            body_septets = gsm7_septets(piece)
+            if header:
+                body = header + pack_septets(body_septets, 1)      # one fill bit after the six header octets
+                length = 7 + len(body_septets)
+            else:
+                body = pack_septets(body_septets)
+                length = len(body_septets)
+        else:
+            encoded = piece.encode('utf-16-be')
+            body = header + encoded
+            length = len(body)
+        tpdu = bytes([0x51 if header else 0x11, 0x00]) + destination_field(number) + \
+            bytes([0x00, 0x00 if gsm else 0x08, 0xaa, length]) + body
+        out.append(('00' + tpdu.hex().upper(), len(tpdu)))
+    return out
+
+
+class Inbox:
+    """Received messages stay here, for root only, until the session has taken them. A message is on disk before the
+    network hears it arrived, so a crash cannot lose one. The parts of a long message wait in one file."""
+
+    def __init__(self, folder=INBOX, clock=time.time):
+        self.folder = folder
+        self.clock = clock
+        os.makedirs(folder, mode=0o700, exist_ok=True)
+        self.parts_path = os.path.join(folder, 'parts')
+        self.parts = {}
+        try:
+            with open(self.parts_path) as f:
+                self.parts = json.load(f)
+        except (OSError, ValueError):
+            pass
+        self.counter = int(clock() * 1000)
+
+    def write_json(self, path, value):
+        partial = path + '.part'
+        fd = os.open(partial, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, 'w') as f:
+            json.dump(value, f)
+            f.flush()
+            os.fsync(f.fileno())
+        os.rename(partial, path)
+
+    def store(self, text, sender, sent):
+        self.counter += 1
+        name = str(self.counter)
+        self.write_json(os.path.join(self.folder, name + '.json'), {'text': text, 'sender': sender, 'sent': sent})
+        return name
+
+    def add(self, message):
+        """One decoded message or part. Returns whether a whole message is now waiting."""
+        if not message['part']:
+            self.store(message['text'], message['sender'], message['sent'])
+            return True
+        reference, total, number = message['part']
+        key = '%s/%d/%d' % (message['sender'], reference, total)
+        entry = self.parts.setdefault(key, {'sender': message['sender'], 'sent': message['sent'], 'total': total,
+                                            'first': self.clock(), 'got': {}})
+        entry['got'][str(number)] = message['text']
+        complete = len(entry['got']) >= total
+        if complete:
+            self.finish(key)
+        self.write_json(self.parts_path, self.parts)
+        return complete
+
+    def finish(self, key):
+        entry = self.parts[key]
+        got = entry['got']
+        self.store(''.join(got[k] for k in sorted(got, key=int)), entry['sender'], entry['sent'])
+        del self.parts[key]
+
+    def pending(self):
+        """What is waiting. A long message whose other parts never came shows after a day with what did come."""
+        stale = [k for k, e in self.parts.items() if self.clock() - e['first'] > PART_HOURS * 3600]
+        for key in stale:
+            self.finish(key)
+        if stale:
+            self.write_json(self.parts_path, self.parts)
+        out = []
+        for name in sorted(os.listdir(self.folder)):
+            if name.endswith('.json'):
+                try:
+                    with open(os.path.join(self.folder, name)) as f:
+                        out.append((name[:-5], json.load(f)))
+                except (OSError, ValueError):
+                    log('a stored message could not be read')
+        return out
+
+    def acknowledge(self, name):
+        if re.fullmatch(r'\d+', name):
+            try:
+                os.unlink(os.path.join(self.folder, name + '.json'))
+            except FileNotFoundError:
+                pass
+
+
+class Phone:
+    """What this program knows and does, with no bus and no port: frames come in through on_frame and go out through
+    write, and the session hears through changed that it should ask again."""
+
+    def __init__(self, write, inbox, changed, stack=DEFAULT_STACK, clock=time.monotonic, wall_clock=time.time, set_wall_clock=None,
+                 speaker_flag=SPEAKER_FLAG, on_pending=None):
+        self.write = write
+        self.inbox = inbox
+        self.changed = changed
+        self.stack = stack
+        self.clock = clock
+        self.wall_clock = wall_clock
+        self.set_wall_clock = set_wall_clock or (lambda moment: time.clock_settime(time.CLOCK_REALTIME, moment))
+        self.on_pending = on_pending
+        self.next_clock_check = 0
+        self.last_cause = 0
+        self.calls = {}
+        self.pending = {}
+        self.transaction = 100
+        self.reference = 0
+        self.ready = False
+        self.dialed = ''
+        self.speaker_flag = speaker_flag
+        self.set_speaker(False)     # a flag left by a crash must not decide the next call
+
+    @property
+    def speaker(self):
+        return os.path.exists(self.speaker_flag)
+
+    def set_speaker(self, on):
+        """Returns whether the flag changed. It needs a call: with none, nothing would clear it before the next one."""
+        if on == self.speaker or (on and not self.calls):
+            return False
+        try:
+            if on:
+                os.close(os.open(self.speaker_flag, os.O_WRONLY | os.O_CREAT | os.O_CLOEXEC, 0o644))
+            else:
+                os.unlink(self.speaker_flag)
+        except OSError as e:
+            log('the speaker flag was not changed: %s' % e.strerror)
+            return False
+        self.changed()
+        return True
+
+    def request(self, message, payload, expected, answered, seconds=REQUEST_SECONDS, stack=None):
+        self.transaction = 100 + (self.transaction - 99) % 30000
+        self.pending[self.transaction] = (expected, answered, self.clock() + seconds)
+        if self.on_pending:
+            self.on_pending()
+        self.write(frame(message, self.stack if stack is None else stack, self.transaction, payload))
+
+    def expire(self):
+        """Requests the modem never answered."""
+        now = self.clock()
+        for transaction, (_, answered, deadline) in list(self.pending.items()):
+            if now > deadline:
+                del self.pending[transaction]
+                answered(None)
+        return True
+
+    def start(self):
+        """The handshake, then a registration for each thing this program wants to hear about."""
+        client = PORT.encode() + b'\0'
+        steps = [(OPEN_REQ, tlv(0x0100, u32(2)) + tlv(0x0101, client) + tlv(0x0102, bytes([1])), OPEN_CNF, ALL_STACKS)]
+        for stack in (1, 2):
+            steps += [(REGISTER_IND_REQ, tlv(0x0100, struct.pack('<H', ind)), REGISTER_IND_CNF, stack) for ind in INDICATIONS]
+        steps += [(REGISTER_CMD_REQ, tlv(0x0100, struct.pack('<H', cmd)), REGISTER_CMD_CNF, ALL_STACKS) for cmd in COMMANDS]
+        failed = []
+
+        def next_step(answer=None):
+            if answer is not None and number_of(answer, 0):
+                failed.append(1)
+            if answer is None and next_step.started:
+                failed.append(1)
+            next_step.started = True
+            if steps:
+                message, payload, expected, stack = steps.pop(0)
+                self.request(message, payload, expected, next_step, stack=stack)
+            else:
+                self.ready = not failed
+                log('ready' if self.ready else 'the modem refused %d registrations' % len(failed))
+                self.changed()
+        next_step.started = False
+        self.request(TEST_REQ, b'', TEST_CNF, lambda _: next_step(), stack=ALL_STACKS)
+
+    def check_clock(self):
+        """This phone has no working RTC: every boot starts with an old time, and TLS refuses certificates with it. The
+        network says the time soon after registration, when the operator sends it at all."""
+        if not self.ready or self.clock() < self.next_clock_check:
+            return True
+
+        def answered(tlvs):
+            moment = time_from_network(tlvs.get(0x0100, b'')) if tlvs and tlvs.get(0x0101, b'\0')[0] == 1 else None
+            if moment is None:
+                return
+            self.next_clock_check = self.clock() + CLOCK_RECHECK_SECONDS
+            moved = moment - self.wall_clock()
+            if abs(moved) > CLOCK_TOLERANCE:
+                try:
+                    self.set_wall_clock(moment)
+                    log('clock set from the network, moved %d seconds' % moved)
+                except OSError as e:
+                    log('the clock could not be set: %s' % e.strerror)
+        self.request(NITZ_REQ, b'', NITZ_CNF, answered)
+        return True
+
+    def on_frame(self, message, stack, transaction, payload):
+        tlvs = parse_tlvs(payload)
+        entry = self.pending.get(transaction)
+        if entry and entry[0] == message:
+            del self.pending[transaction]
+            entry[1](tlvs)
+        elif message == CALL_APPROVE_CMD:
+            self.on_call_request(stack, transaction, tlvs)
+        elif message == CALL_STATUS_IND:
+            self.on_call_status(tlvs)
+        elif message == CALL_CRSS_IND:
+            self.on_caller_line(tlvs)
+        elif message == SMS_NEW_CMD:
+            self.on_new_sms(stack, transaction, tlvs)
+        elif message == SMS_REPORT_CMD:
+            self.write(frame(SMS_REPORT_RSP, stack, transaction, tlv(0x0100, bytes([0]))))
+        elif message == USSD_IND:
+            self.on_ussd(tlvs)
+
+    def on_call_request(self, stack, transaction, tlvs):
+        """The modem asks before it lets a call ring. Allow it: the person decides on the screen."""
+        call = number_of(tlvs, 0x0100)
+        number = with_plus(text_of(tlvs.get(0x8101)), number_of(tlvs, 0x0102))
+        self.write(frame(CALL_APPROVE_RSP, stack, transaction, tlv(0x0100, bytes([1])) + tlv(0x0102, u32(call)) +
+                         tlv(0x0103, u32(number_of(tlvs, 0x0103)))))
+        self.calls[call] = {'state': 'incoming', 'number': number, 'incoming': True}
+        log('call %d incoming' % call)
+        self.changed()
+
+    def on_call_status(self, tlvs):
+        call = number_of(tlvs, 0x0100)
+        kind = number_of(tlvs, 0x0109)
+        self.last_cause = number_of(tlvs, 0x010a) or self.last_cause     # the last messages of a call often say 0
+        if kind == MSG_ALL_ENDED or kind == MSG_ENDED:
+            gone = list(self.calls) if kind == MSG_ALL_ENDED else [call] if call in self.calls else []
+            for item in gone:
+                del self.calls[item]
+                log('call %d ended, cause %d' % (item, self.last_cause))
+            if not self.calls:
+                self.last_cause = 0
+                if gone:
+                    self.set_speaker(False)
+            if gone:
+                self.changed()
+            return
+        state = CALL_STATE.get(kind)
+        if state is None:
+            return
+        entry = self.calls.get(call)
+        if entry is None:
+            number = with_plus(text_of(tlvs.get(0x8104)), number_of(tlvs, 0x0103))
+            entry = self.calls[call] = {'state': state, 'number': number or self.dialed, 'incoming': kind == MSG_SETUP}
+        elif entry['state'] == state or kind == MSG_SETUP:
+            return
+        else:
+            entry['state'] = state
+        log('call %d %s' % (call, state))
+        self.changed()
+
+    def on_caller_line(self, tlvs):
+        """The caller's number can come after the call request."""
+        number = with_plus(text_of(tlvs.get(0x8101)), number_of(tlvs, 0x0102))
+        for entry in self.calls.values():
+            if number and entry['state'] == 'incoming' and not entry['number']:
+                entry['number'] = number
+                self.changed()
+
+    def on_new_sms(self, stack, transaction, tlvs):
+        """On disk first, then the acknowledgement. What cannot be read is acknowledged too: the network would only
+        send it again and again."""
+        waiting = False
+        try:
+            message = decode_deliver(pdu_from_new_sms(tlvs.get(0x8104, b'')).hex())
+            if message['text'] is None:
+                log('a message for no reader dropped')
+            else:
+                waiting = self.inbox.add(message)
+        except ValueError:
+            log('a received message could not be read')
+        except OSError as e:
+            log('a received message could not be stored: %s' % e.strerror)
+            self.write(frame(SMS_NEW_RSP, stack, transaction, tlv(0x0100, bytes([1])) + tlv(0x0101, bytes([SMS_MEMORY_FULL]))))
+            return
+        self.write(frame(SMS_NEW_RSP, stack, transaction, tlv(0x0100, bytes([0]))))
+        log('message received')
+        if waiting:
+            self.changed()
+
+    def on_ussd(self, tlvs):
+        """A message the network starts itself. It waits with the SMS, marked as what it is."""
+        text = text_of(tlvs.get(0x0104) or tlvs.get(0x8104))
+        if number_of(tlvs, 0x0100) == USSD_FURTHER_ACTION:
+            self.request(USSD_CANCEL_REQ, tlv(0x0100, bytes([0])), USSD_CANCEL_CNF, lambda _: None)
+        if text:
+            try:
+                self.inbox.store(text, 'USSD', '')
+            except OSError as e:
+                log('a network message could not be stored: %s' % e.strerror)
+                return
+            log('network message received')
+            self.changed()
+
+    def answer_of(self, name, done, failed):
+        """The reply to one request, for the session. The modem's result code goes in the log too."""
+        def answered(tlvs):
+            if tlvs is None:
+                log('%s: no answer' % name)
+                failed('no answer from the modem')
+            elif number_of(tlvs, 0x0000):
+                log('%s: refused, %#x' % (name, number_of(tlvs, 0x0000)))
+                failed('the modem refused: %#x' % number_of(tlvs, 0x0000))
+            else:
+                done()
+        return answered
+
+    def dial(self, number, done, failed):
+        if not NUMBER.fullmatch(number):
+            failed('not a phone number')
+        elif self.calls:
+            failed('a call is already up')
+        else:
+            self.dialed = number
+            payload = (tlv(0x8100, number.encode() + b'\0') + tlv(0x0101, u32(2)) + tlv(0x0102, u32(1)) +
+                       tlv(0x0103, u32(5)) + tlv(0x0104, u32(0)) + tlv(0x0108, bytes([0])))
+            self.request(DIAL_REQ, payload, DIAL_CNF, self.answer_of('dial', done, failed))
+
+    def answer(self, call, done, failed):
+        if call not in self.calls:
+            failed('no such call')
+        else:
+            self.request(ANSWER_REQ, b'', ANSWER_CNF, self.answer_of('answer', done, failed))
+
+    def hangup(self, call, done, failed):
+        if call not in self.calls:
+            failed('no such call')
+        else:
+            def answered(tlvs):
+                # The call can end just before this answer, which then refuses a call that is gone: that is what was asked for.
+                if tlvs is not None and number_of(tlvs, 0x0000) and call not in self.calls:
+                    done()
+                else:
+                    self.answer_of('hangup', done, failed)(tlvs)
+            self.request(HANGUP_REQ, tlv(0x0100, u32(0)) + tlv(0x0101, u32(call)), HANGUP_CNF, answered)
+
+    def send_message(self, number, text, done, failed):
+        try:
+            self.reference = (self.reference + 1) & 0xff
+            parts = encode_submit(number, text, self.reference)
+        except ValueError as e:
+            failed(str(e))
+            return
+
+        def next_part():
+            if not parts:
+                log('message sent')
+                done()
+                return
+            pdu, length = parts.pop(0)
+            payload = tlv(0x0100, bytes([0])) + tlv(0x8101, bytes.fromhex(pdu)) + tlv(0x0102, bytes([length]))
+            if parts:
+                payload += tlv(0x0104, bytes([1]))     # more parts follow: the modem keeps the radio link
+            self.request(SMS_SEND_REQ, payload, SMS_SEND_CNF, self.answer_of('send', next_part, failed), SMS_SECONDS)
+        next_part()
+
+    def ussd(self, code, done, failed):
+        """One question to the operator. A menu that wants a reply is closed again: the session shows the text."""
+        if not re.fullmatch(r'[0-9*#]{1,64}', code):
+            failed('not a USSD code')
+            return
+
+        def answered(tlvs):
+            if number_of(tlvs, 0x0100) == USSD_FURTHER_ACTION:
+                self.request(USSD_CANCEL_REQ, tlv(0x0100, bytes([0])), USSD_CANCEL_CNF, lambda _: None)
+            done(text_of(tlvs.get(0x8104)))
+        payload = tlv(0x0101, u32(0x44)) + tlv(0x0102, bytes([len(code)])) + tlv(0x8103, code.encode() + b'\0')
+        self.request(USSD_REQ, payload, USSD_CNF, lambda tlvs: self.answer_of('ussd', lambda: answered(tlvs), failed)(tlvs),
+                     USSD_SECONDS)
+
+
+def modem_ready():
+    with open(READY_STATE) as f:
+        return f.read().split()[0] == 'md1:4' and os.path.exists(RADIO_DONE)
+
+
+def read_stack():
+    """The stack the SIM is on, which is also the mask of AT+ESIMMAP. The data call's program reads the same."""
+    lock = os.open(AT_LOCK, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        fd = os.open(AT_PORT, os.O_RDWR | os.O_NONBLOCK | os.O_CLOEXEC)
+        try:
+            os.write(fd, b'AT+ESIMMAP?\r')
+            answer = b''
+            end = time.monotonic() + 5
+            while time.monotonic() < end and b'OK' not in answer and b'ERROR' not in answer:
+                if select.select([fd], [], [], 0.2)[0]:
+                    answer += os.read(fd, 4096)
+        finally:
+            os.close(fd)
+    finally:
+        os.close(lock)
+    found = re.search(rb'\+ESIMMAP: *([12])\b', answer)
+    return int(found.group(1)) if found else DEFAULT_STACK
+
+
+def write_all(fd, data):
+    end = time.monotonic() + 5
+    while data:
+        select.select([], [fd], [], 1)
+        try:
+            data = data[os.write(fd, data):]
+        except BlockingIOError:
+            if time.monotonic() > end:
+                raise
+
+
+def serve():
+    import dbus
+    import dbus.mainloop.glib
+    import dbus.service
+    from gi.repository import GLib
+    dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)
+    bus = dbus.SystemBus()
+
+    class Refused(dbus.DBusException):
+        _dbus_error_name = BUS_NAME + '.Refused'
+
+    class Service(dbus.service.Object):
+        def __init__(self):
+            super().__init__(bus, OBJECT_PATH)
+            self.phone = None
+
+        @dbus.service.signal(INTERFACE, signature='')
+        def Changed(self):
+            """Something changed. It carries nothing: numbers and text go only to who may ask for them."""
+
+        @dbus.service.signal(INTERFACE, signature='u')
+        def HangingUp(self, call):
+            """Someone here ended this call, so it was not missed. It comes before the call goes from Calls."""
+
+        def usable(self, failed):
+            if self.phone is None or not self.phone.ready:
+                failed(Refused('the modem is not ready'))
+                return False
+            return True
+
+        @dbus.service.method(INTERFACE, out_signature='a(ussb)')
+        def Calls(self):
+            calls = self.phone.calls if self.phone else {}
+            return [(call, c['state'], c['number'], c['incoming']) for call, c in sorted(calls.items())]
+
+        @dbus.service.method(INTERFACE, out_signature='b')
+        def Speaker(self):
+            return bool(self.phone and self.phone.speaker)
+
+        @dbus.service.method(INTERFACE, in_signature='b')
+        def SetSpeaker(self, on):
+            if self.phone is None or not self.phone.calls:
+                raise Refused('there is no call')
+            self.phone.set_speaker(bool(on))
+
+        @dbus.service.method(INTERFACE, in_signature='s', async_callbacks=('done', 'failed'))
+        def Dial(self, number, done, failed):
+            if self.usable(failed):
+                self.phone.dial(str(number), done, lambda why: failed(Refused(why)))
+
+        @dbus.service.method(INTERFACE, in_signature='u', async_callbacks=('done', 'failed'))
+        def Answer(self, call, done, failed):
+            if self.usable(failed):
+                self.phone.answer(int(call), done, lambda why: failed(Refused(why)))
+
+        @dbus.service.method(INTERFACE, in_signature='u', async_callbacks=('done', 'failed'))
+        def Hangup(self, call, done, failed):
+            if self.usable(failed):
+                self.HangingUp(call)
+                self.phone.hangup(int(call), done, lambda why: failed(Refused(why)))
+
+        @dbus.service.method(INTERFACE, in_signature='ss', async_callbacks=('done', 'failed'))
+        def SendMessage(self, number, text, done, failed):
+            if self.usable(failed):
+                self.phone.send_message(str(number), str(text), done, lambda why: failed(Refused(why)))
+
+        @dbus.service.method(INTERFACE, in_signature='s', out_signature='s', async_callbacks=('done', 'failed'))
+        def Ussd(self, code, done, failed):
+            if self.usable(failed):
+                self.phone.ussd(str(code), done, lambda why: failed(Refused(why)))
+
+        @dbus.service.method(INTERFACE, out_signature='a(sa{ss})')
+        def Messages(self):
+            return [(name, {k: str(v) for k, v in fields.items()}) for name, fields in inbox.pending()]
+
+        @dbus.service.method(INTERFACE, in_signature='s')
+        def Acknowledge(self, name):
+            inbox.acknowledge(str(name))
+
+    inbox = Inbox()
+    service = Service()
+    name = dbus.service.BusName(BUS_NAME, bus)
+    loop = GLib.MainLoop()
+    state = {'code': 0, 'buffer': b''}
+
+    def stop(why):
+        log(why)
+        state['code'] = 1
+        loop.quit()
+        return False
+
+    def attach():
+        if not modem_ready():
+            return True
+        stack = read_stack()
+        fd = os.open(PORT, os.O_RDWR | os.O_NONBLOCK | os.O_CLOEXEC)
+
+        def write(data):
+            try:
+                write_all(fd, data)
+            except OSError as e:
+                stop('the control port failed: %s' % e.strerror)
+
+        def readable(_, condition):
+            if condition & (GLib.IO_HUP | GLib.IO_ERR):
+                return stop('the control port closed')
+            try:
+                state['buffer'] += os.read(fd, 65536)
+            except BlockingIOError:
+                return True
+            except OSError as e:
+                return stop('the control port failed: %s' % e.strerror)
+            while True:
+                item, state['buffer'] = pop_frame(state['buffer'])
+                if not item:
+                    return True
+                service.phone.on_frame(*item)
+
+        expire_timer = [None]
+
+        def expire_tick():
+            service.phone.expire()
+            if service.phone.pending:
+                return True
+            expire_timer[0] = None
+            return False
+
+        def ensure_expire_timer():
+            if expire_timer[0] is None and service.phone.pending:
+                expire_timer[0] = GLib.timeout_add_seconds(1, expire_tick)
+
+        service.phone = Phone(write, inbox, service.Changed, stack, on_pending=ensure_expire_timer)
+        GLib.io_add_watch(fd, GLib.IO_IN | GLib.IO_HUP | GLib.IO_ERR, readable)
+        GLib.timeout_add_seconds(CLOCK_CHECK_SECONDS, service.phone.check_clock)
+        service.phone.start()
+        log('stack %d' % stack)
+        return False
+
+    GLib.timeout_add_seconds(1, attach)
+    loop.run()
+    del name
+    return state['code']
+
+
+if __name__ == '__main__':
+    sys.exit(serve())

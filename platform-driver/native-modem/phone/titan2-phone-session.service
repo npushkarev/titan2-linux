@@ -1,0 +1,12 @@
+[Unit]
+Description=Shows calls and messages from the modem in the session
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+ExecStart=/usr/local/bin/titan2-phone --session
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=graphical-session.target

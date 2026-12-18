@@ -1,0 +1,14 @@
+#!/bin/sh
+# The way back: the user's brightness, the screen on and every input device let go. It runs when the
+# daemon stops. Over SSH stop the unit instead: this alone leaves a running daemon believing the
+# screen is off.
+saved=/run/titan2-screen-brightness
+# The daemon pads the number, which the driver would refuse. It may have stopped while dimmed.
+[ -r "$saved" ] && echo $(cat "$saved") > /sys/class/backlight/titan2-front/brightness
+echo on > /sys/class/backlight/titan2-front/panel
+for sleep_ctl in /sys/bus/i2c/drivers/titan2-touch/*/sleep /sys/bus/i2c/drivers/titan2-trackpad/*/sleep /sys/bus/i2c/drivers/titan2-keyboard/*/sleep; do
+	[ -w "$sleep_ctl" ] && echo 0 > "$sleep_ctl"
+done
+for inhibited in /sys/class/input/input*/inhibited; do
+	echo 0 > "$inhibited"
+done

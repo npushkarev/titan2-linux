@@ -1,0 +1,13 @@
+[Unit]
+Description=Charge the battery with stock limits (MT6375)
+After=titan2-native-bringup.service
+ConditionPathExists=/sys/bus/platform/devices/11280000.i2c
+
+[Service]
+ExecStartPre=-/usr/local/libexec/titan2-native/titan2-charger-load
+ExecStart=/usr/local/sbin/titan2-chargerd
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=titan2-native.target

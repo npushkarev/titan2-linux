@@ -1,0 +1,37 @@
+From 73dc2fb7dd43c417d9e2ff176501e5a70e8c7c9e Mon Sep 17 00:00:00 2001
+From: Nikita Pushkarev <nikita79194106849@gmail.com>
+Date: Fri, 18 Dec 2026 09:56:38 +0300
+Subject: [PATCH 2/4] Input: rmi4 - i2c: invalidate cached page after failed
+ page switch
+
+When rmi_set_page() fails to send the page-select command over I2C, the
+controller's active page is no longer guaranteed to match rmi_i2c->page
+(for example, the device may have accepted the write before a bus error
+or reset back to page 0).
+
+Reset rmi_i2c->page to -1 on failure so the next transfer explicitly
+re-selects the required page instead of assuming the previous cached page
+is still active.
+
+Fixes: fdf51604f104 ("Input: synaptics-rmi4 - add I2C transport driver")
+Signed-off-by: Nikita Pushkarev <nikita79194106849@gmail.com>
+---
+ drivers/input/rmi4/rmi_i2c.c | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/drivers/input/rmi4/rmi_i2c.c b/drivers/input/rmi4/rmi_i2c.c
+index 4c95ed4..d38dc95 100644
+--- a/drivers/input/rmi4/rmi_i2c.c
++++ b/drivers/input/rmi4/rmi_i2c.c
+@@ -68,6 +68,8 @@ static int rmi_set_page(struct rmi_i2c_xport *rmi_i2c, u8 page)
+ 
+ 	retval = i2c_master_send(client, txbuf, sizeof(txbuf));
+ 	if (retval != sizeof(txbuf)) {
++		/* A failed transfer may already have changed the selected page. */
++		rmi_i2c->page = -1;
+ 		dev_err(&client->dev,
+ 			"%s: set page failed: %d.", __func__, retval);
+ 		return (retval < 0) ? retval : -EIO;
+-- 
+2.53.0
+

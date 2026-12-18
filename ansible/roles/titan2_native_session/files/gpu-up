@@ -1,0 +1,21 @@
+#!/bin/bash
+# Power the Mali GPU through the GPUEB firmware the bootloader started and bind Panthor to it. It
+# must run after titan2-lk-kms, which stays card0. Lomiri draws with the CPU when this fails.
+set -u
+modules=/var/lib/titan2-native-dev/$(uname -r)/work/titan2-gpu
+
+if [ -e /etc/titan2-native/no-gpu ]; then
+	echo "/etc/titan2-native/no-gpu is present, so the GPU stays off." >&2
+	exit 1
+fi
+if [ ! -e /sys/module/titan2_lk_kms ]; then
+	echo "titan2-lk-kms is not loaded, and it must come first." >&2
+	exit 1
+fi
+load() {
+	local name=$1
+	shift
+	[ -e "/sys/module/${name//-/_}" ] || insmod "$modules/$name.ko" "$@"
+}
+load gpu-sched && load drm_exec && load drm_gpuvm &&
+	load titan2-gpueb stage=2 keep=1 && load titan2-panthor

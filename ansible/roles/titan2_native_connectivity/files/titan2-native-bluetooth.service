@@ -1,0 +1,18 @@
+[Unit]
+Description=Bluetooth radio, bridged from the vendor driver to a virtual controller for BlueZ
+DefaultDependencies=no
+Conflicts=shutdown.target
+Before=shutdown.target
+# After Wi-Fi's unit, which loads the modules: at shutdown the radio closes first, then Wi-Fi switches off and CONN goes down.
+After=titan2-native-connectivity.service
+Requires=titan2-native-connectivity.service
+StartLimitIntervalSec=300
+StartLimitBurst=3
+
+[Service]
+Type=simple
+# Opening /dev/stpbt powers the radio on and closing it powers it off. The address comes from the NVRAM record on the
+# modem's read-only nvdata mount, as stock's code gives it, and is never printed.
+ExecStart=/usr/bin/python3 -I -B /usr/local/libexec/titan2-native/titan2-bt-bridge --bdaddr-from /run/titan2-modem/ro/nvdata
+Restart=on-failure
+RestartSec=10

@@ -1,0 +1,95 @@
+---
+# Native Titan 2 rear display (CO5300 on OVL3/DSI1) and rear touch (Hynitron CST92xx on I2C2 0x5a).
+- name: Refuse any other device
+  ansible.builtin.assert:
+    that:
+      - native_expected_serial is match('^TITAN2[0-9A-Za-z]+$')
+
+- name: Build rear touch and rear display modules against running kernel SDK
+  when: not (native_rear_skip_build | default(false) | bool)
+  delegate_to: localhost
+  ansible.builtin.command:
+    argv:
+      - "{{ native_repo_root }}/ansible/bin/titan2-native-build"
+      - "{{ native_expected_release }}"
+      - "{{ item.name }}"
+      - "{{ lookup('env', 'HOME') }}/.cache/titan2-native/{{ native_expected_release }}/{{ item.name }}"
+      - "{{ native_repo_root }}/{{ item.src }}"
+  loop:
+    - { name: titan2-rear-touch-dev, src: platform-driver/native-rear-touch }
+    - { name: titan2-rear-kms, src: platform-driver/native-rear-display }
+  loop_control:
+    label: "{{ item.name }}"
+  changed_when: true
+
+- name: Create target directories
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    mode: '0755'
+  loop:
+    - /usr/local/libexec/titan2-native
+    - "/var/lib/titan2-native-dev/{{ native_expected_release }}/work/titan2-rear-touch-dev"
+    - "/var/lib/titan2-native-dev/{{ native_expected_release }}/work/titan2-rear-kms"
+
+- name: Upload built rear kernel modules
+  ansible.builtin.copy:
+    src: "{{ lookup('env', 'HOME') }}/.cache/titan2-native/{{ native_expected_release }}/{{ item.name }}/{{ item.file }}"
+    dest: "/var/lib/titan2-native-dev/{{ native_expected_release }}/work/{{ item.name }}/{{ item.file }}"
+    mode: '0644'
+  loop:
+    - { name: titan2-rear-touch-dev, file: titan2-rear-touch-dev.ko }
+    - { name: titan2-rear-kms, file: titan2-rear-kms.ko }
+  loop_control:
+    label: "{{ item.file }}"
+  register: native_rear_modules_upload
+
+- name: Unload previously loaded rear kernel modules when updated
+  when: native_rear_modules_upload is changed
+  ansible.builtin.raw: |
+    set -eu
+    systemctl stop titan2-native-rear.service || true
+    if [ -d /sys/module/titan2_rear_kms ]; then
+      rmmod titan2_rear_kms
+    fi
+    adapter=$(basename /sys/bus/platform/devices/11c22000.i2c/i2c-* 2>/dev/null || true)
+    if [ -n "$adapter" ]; then
+      num=${adapter#i2c-}
+      if [ -e "/sys/bus/i2c/devices/${num}-005a" ]; then
+        echo 0x5a > "/sys/bus/i2c/devices/${adapter}/delete_device"
+      fi
+    fi
+    if [ -d /sys/module/titan2_rear_touch_dev ]; then
+      rmmod titan2_rear_touch_dev
+    fi
+  changed_when: true
+
+- name: Install rear udev isolation rule, bringup helper, UI daemon and systemd unit
+  ansible.builtin.copy:
+    src: "{{ item.src }}"
+    dest: "{{ item.dest }}"
+    mode: "{{ item.mode }}"
+  loop:
+    - { src: 90-titan2-rear-touch.rules, dest: /etc/udev/rules.d/90-titan2-rear-touch.rules, mode: '0644' }
+    - { src: titan2-rear-bringup, dest: /usr/local/libexec/titan2-native/titan2-rear-bringup, mode: '0755' }
+    - { src: "{{ native_repo_root }}/platform-driver/native-rear-display/titan2-rear-ui", dest: /usr/local/sbin/titan2-rear-ui, mode: '0755' }
+    - { src: titan2-native-rear.service, dest: /etc/systemd/system/titan2-native-rear.service, mode: '0644' }
+  loop_control:
+    label: "{{ item.dest }}"
+
+- name: Reload udev rules, start rear display and rear touch service, and verify status
+  ansible.builtin.raw: |
+    set -eu
+    udevadm control --reload-rules || true
+    systemctl daemon-reload
+    systemctl enable titan2-native-rear.service
+    systemctl restart titan2-native-rear.service
+    sleep 3
+    systemctl is-active titan2-native-rear.service
+    /usr/local/sbin/titan2-rear-ui status
+  register: native_rear_status
+  changed_when: true
+
+- name: Show rear display and touch status
+  ansible.builtin.debug:
+    msg: "{{ native_rear_status.stdout_lines }}"

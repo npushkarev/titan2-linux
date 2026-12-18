@@ -1,0 +1,12 @@
+[Unit]
+Description=SSH on the Wi-Fi address, with the cable service's keys
+After=native-fs-ssh-r3.service titan2-native-connectivity.service titan2-native-networkmanager.service
+
+[Service]
+ExecStart=/usr/local/libexec/titan2-native/wifi-ssh
+KillMode=process
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=titan2-native.target

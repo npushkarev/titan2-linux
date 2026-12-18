@@ -1,0 +1,8 @@
+#!/bin/bash
+# Keep a shell on the screen: open a new one when the last one exits.
+export TERM=xterm-256color
+cd "$HOME" || exit 1
+while true; do
+	/usr/bin/weston-terminal --fullscreen --shell=/bin/bash
+	sleep 1
+done

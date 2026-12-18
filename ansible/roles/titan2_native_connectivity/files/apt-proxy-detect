@@ -1,0 +1,9 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+# apt asks this for every download. The USB console's reverse tunnel offers a proxy on a loopback
+# port only while the cable session is up; without it apt must go out directly (Wi-Fi, mobile data).
+if /usr/bin/nc -z -w 1 127.0.0.1 18082 2>/dev/null; then
+    echo "http://127.0.0.1:18082/"
+else
+    echo DIRECT
+fi

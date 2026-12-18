@@ -1,0 +1,125 @@
+From a6e98df8f0cabec3d0207b4faef16e1d7e4d110c Mon Sep 17 00:00:00 2001
+From: Nikita Pushkarev <nikita79194106849@gmail.com>
+Date: Fri, 18 Dec 2026 15:30:31 +0300
+Subject: [PATCH 1/2] dt-bindings: leds: add Orient Chip OCP81375 LED driver
+
+Add Device Tree binding documentation for the Orient Chip OCP81375
+dual-channel I2C LED controller (LM3644-compatible register interface
+with optional HWEN enable GPIO).
+
+Signed-off-by: Nikita Pushkarev <nikita79194106849@gmail.com>
+---
+ .../bindings/leds/ocs,ocp81375.yaml           | 83 +++++++++++++++++++
+ MAINTAINERS                                   |  6 ++
+ 2 files changed, 89 insertions(+)
+ create mode 100644 Documentation/devicetree/bindings/leds/ocs,ocp81375.yaml
+
+diff --git a/Documentation/devicetree/bindings/leds/ocs,ocp81375.yaml b/Documentation/devicetree/bindings/leds/ocs,ocp81375.yaml
+new file mode 100644
+index 0000000..221465c
+--- /dev/null
++++ b/Documentation/devicetree/bindings/leds/ocs,ocp81375.yaml
+@@ -0,0 +1,83 @@
++# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
++%YAML 1.2
++---
++$id: http://devicetree.org/schemas/leds/ocs,ocp81375.yaml#
++$schema: http://devicetree.org/meta-schemas/core.yaml#
++
++title: Orient Chip OCP81375 Dual-Channel I2C LED Driver
++
++maintainers:
++  - Nikita Pushkarev <nikita79194106849@gmail.com>
++
++description: |
++  The Orient Chip OCP81375 is an LM3644-compatible dual-channel synchronous
++  boost LED driver controlled over I2C with an optional hardware enable
++  (HWEN) GPIO.
++
++properties:
++  compatible:
++    const: ocs,ocp81375
++
++  reg:
++    maxItems: 1
++
++  enable-gpios:
++    maxItems: 1
++    description: GPIO connected to the hardware enable (HWEN) pin.
++
++  "#address-cells":
++    const: 1
++
++  "#size-cells":
++    const: 0
++
++patternProperties:
++  "^led@[0-1]$":
++    type: object
++    $ref: common.yaml#
++    unevaluatedProperties: false
++
++    properties:
++      reg:
++        description: LED current sink channel index (0 = LED1, 1 = LED2).
++        enum: [0, 1]
++
++      led-max-microamp:
++        minimum: 977
++        maximum: 179000
++
++    required:
++      - reg
++
++required:
++  - compatible
++  - reg
++  - "#address-cells"
++  - "#size-cells"
++
++additionalProperties: false
++
++examples:
++  - |
++    #include <dt-bindings/gpio/gpio.h>
++    #include <dt-bindings/leds/common.h>
++
++    i2c {
++        #address-cells = <1>;
++        #size-cells = <0>;
++
++        led-controller@63 {
++            compatible = "ocs,ocp81375";
++            reg = <0x63>;
++            #address-cells = <1>;
++            #size-cells = <0>;
++            enable-gpios = <&pio 72 GPIO_ACTIVE_HIGH>;
++
++            led@0 {
++                reg = <0>;
++                function = LED_FUNCTION_TORCH;
++                color = <LED_COLOR_ID_WHITE>;
++                led-max-microamp = <90000>;
++            };
++        };
++    };
+diff --git a/MAINTAINERS b/MAINTAINERS
+index 8014b9f..077103b 100644
+--- a/MAINTAINERS
++++ b/MAINTAINERS
+@@ -19683,6 +19683,12 @@ F:	drivers/mfd/ocelot*
+ F:	drivers/net/dsa/ocelot/ocelot_ext.c
+ F:	include/linux/mfd/ocelot.h
+ 
++OCS OCP81375 LED DRIVER
++M:	Nikita Pushkarev <nikita79194106849@gmail.com>
++L:	linux-leds@vger.kernel.org
++S:	Maintained
++F:	Documentation/devicetree/bindings/leds/ocs,ocp81375.yaml
++
+ OCXL (Open Coherent Accelerator Processor Interface OpenCAPI) DRIVER
+ M:	Mahesh J Salgaonkar <mahesh@linux.ibm.com>
+ R:	Andrew Donnellan <andrew+kernel@donnellan.id.au>
+-- 
+2.53.0
+

@@ -1,0 +1,21 @@
+---
+# Make the modules, the screen and CPU cores come up by themselves on the running native
+# kernel. It builds the modules on the build host with ansible/bin/titan2-native-build, uploads them
+# and links units for this kernel's boot target and for titan2-native.target. Nothing here
+# touches the boot partition.
+# After boot the screen shows Lomiri, or a shell with -e native_session_screen=terminal.
+- name: Install the Titan 2 session on the native root
+  hosts: native_ram
+  gather_facts: false
+  become: false
+  any_errors_fatal: true
+  vars:
+    ansible_ssh_retries: 0
+    ansible_ssh_use_tty: false
+  roles:
+    - titan2_native_session
+  tasks:
+    - name: Install the Lomiri session programs
+      ansible.builtin.include_role:
+        name: titan2_native_lomiri
+        tasks_from: install.yml

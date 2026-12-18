@@ -1,0 +1,93 @@
+---
+- name: Refuse any other device
+  ansible.builtin.assert:
+    that:
+      - native_expected_serial is match('^TITAN2[0-9A-Za-z]+$')
+      - native_identity_command is string
+- name: Check device identity
+  ansible.builtin.raw: "{{ native_identity_command }}"
+  register: native_bt_profiles_identity
+  changed_when: false
+  failed_when: >-
+    native_bt_profiles_identity.rc != 0 or
+    'NATIVE_RAM_SSH_IDENTITY_OK' not in native_bt_profiles_identity.stdout
+  no_log: true
+- name: Build rfcomm.ko and bnep.ko against the R89 SDK
+  delegate_to: localhost
+  when: not (native_bt_profiles_skip_build | bool)
+  ansible.builtin.command:
+    argv:
+      - "{{ native_repo_root }}/platform-driver/native-bt-profiles/build.sh"
+      - "{{ native_bt_profiles_dir }}"
+  environment:
+    TITAN2_NATIVE_RELEASE: "{{ native_expected_release }}"
+  changed_when: true
+- name: Check built archive on this computer
+  delegate_to: localhost
+  ansible.builtin.stat:
+    path: "{{ native_bt_profiles_dir }}/bt-profiles-{{ native_expected_release }}.tar.gz"
+  register: native_bt_profiles_archive
+  failed_when: not native_bt_profiles_archive.stat.exists
+- name: Read active boot target
+  ansible.builtin.raw: >-
+    t=$(tr '\0' '\n' < /proc/1/cmdline | sed -n 's/^--unit=//p');
+    echo "${t:-titan2-native.target}"
+  register: native_bt_profiles_target
+  changed_when: false
+  failed_when: native_bt_profiles_target.stdout | trim is not match('^(native-r[0-9]+|titan2-native)\.target$')
+- name: Create directories on Titan 2
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    state: directory
+    mode: "{{ item.mode }}"
+  loop:
+    - { path: "{{ native_kernel_root }}/work/titan2-bt-profiles", mode: '0700' }
+    - { path: /usr/local/libexec/titan2-native, mode: '0755' }
+    - { path: "/etc/systemd/system/{{ native_bt_profiles_target.stdout | trim }}.wants", mode: '0755' }
+    - { path: /etc/systemd/system/titan2-native.target.wants, mode: '0755' }
+- name: Unpack Bluetooth profile modules
+  ansible.builtin.unarchive:
+    src: "{{ native_bt_profiles_archive.stat.path }}"
+    dest: "{{ native_kernel_root }}/work/titan2-bt-profiles"
+- name: Install loader script
+  ansible.builtin.copy:
+    src: titan2-bt-profiles-load
+    dest: /usr/local/libexec/titan2-native/titan2-bt-profiles-load
+    mode: '0700'
+- name: Install systemd unit
+  ansible.builtin.copy:
+    src: titan2-native-bt-profiles.service
+    dest: /etc/systemd/system/titan2-native-bt-profiles.service
+    mode: '0644'
+- name: Enable unit in boot targets
+  ansible.builtin.file:
+    src: /etc/systemd/system/titan2-native-bt-profiles.service
+    dest: /etc/systemd/system/{{ item }}.wants/titan2-native-bt-profiles.service
+    state: link
+  loop: "{{ [native_bt_profiles_target.stdout | trim, 'titan2-native.target'] | unique }}"
+- name: Load rfcomm and bnep and restart BlueZ
+  ansible.builtin.raw: |
+    set -eu
+    systemctl daemon-reload
+    systemctl restart titan2-native-bt-profiles.service
+    if systemctl is-active -q titan2-native-bluetoothd.service; then
+      since=$(date '+%Y-%m-%d %H:%M:%S')
+      systemctl restart titan2-native-bluetoothd.service
+      sleep 2
+      rfcomm_err=$(journalctl -u titan2-native-bluetoothd.service --since "$since" --no-pager -p err 2>/dev/null | grep -c 'RFCOMM' || true)
+      echo "bt_rfcomm_err=${rfcomm_err}"
+    else
+      echo "bt_rfcomm_err=skipped"
+    fi
+    python3 -I -B -c "import socket; s = socket.socket(socket.AF_BLUETOOTH, socket.SOCK_STREAM, socket.BTPROTO_RFCOMM); s.close(); print('RFCOMM_SOCKET_OK')"
+    ls -d /sys/module/rfcomm /sys/module/bnep
+    echo "tainted=$(cat /proc/sys/kernel/tainted)"
+  register: native_bt_profiles_verify
+  changed_when: true
+  failed_when: >-
+    native_bt_profiles_verify.rc != 0 or
+    'RFCOMM_SOCKET_OK' not in native_bt_profiles_verify.stdout or
+    'bt_rfcomm_err=0' not in native_bt_profiles_verify.stdout
+- name: Show Bluetooth profiles verification
+  ansible.builtin.debug:
+    msg: "{{ native_bt_profiles_verify.stdout_lines }}"

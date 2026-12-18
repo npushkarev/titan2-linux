@@ -1,0 +1,105 @@
+---
+- name: Refuse any other device
+  ansible.builtin.assert:
+    that:
+      - native_expected_serial is match('^TITAN2[0-9A-Za-z]+$')
+      - native_identity_command is string
+- name: Check device identity
+  ansible.builtin.raw: "{{ native_identity_command }}"
+  register: native_pwm_identity
+  changed_when: false
+  failed_when: >-
+    native_pwm_identity.rc != 0 or
+    'NATIVE_RAM_SSH_IDENTITY_OK' not in native_pwm_identity.stdout
+- name: Check the kernel and the boot target
+  ansible.builtin.raw: >-
+    [ "$(uname -r)" = "{{ native_expected_release }}" ] && {
+    t=$(tr '\0' '\n' < /proc/1/cmdline | sed -n 's/^--unit=//p');
+    echo "${t:-titan2-native.target}"; }
+  register: native_pwm_target
+  changed_when: false
+  failed_when: >-
+    native_pwm_target.rc != 0 or
+    native_pwm_target.stdout | trim is not match('^(native-r[0-9]+|titan2-native)\.target$')
+- name: Check the module on this computer
+  delegate_to: localhost
+  ansible.builtin.stat:
+    path: "{{ native_pwm_dir }}/titan2-pwm.ko"
+    checksum_algorithm: sha256
+  register: native_pwm_local
+  failed_when: not native_pwm_local.stat.exists or native_pwm_local.stat.checksum != native_pwm_module_sha256
+- name: Create the module directory
+  ansible.builtin.file:
+    path: "{{ native_pwm_module | dirname }}"
+    state: directory
+    mode: '0755'
+- name: Install the module
+  ansible.builtin.copy:
+    src: "{{ native_pwm_dir }}/titan2-pwm.ko"
+    dest: "{{ native_pwm_module }}"
+    mode: '0644'
+  register: native_pwm_copied
+- name: Install the ir tool
+  ansible.builtin.copy:
+    src: "{{ native_repo_root }}/platform-driver/native-pwm/owner/ir"
+    dest: /usr/local/bin/ir
+    mode: '0755'
+- name: Create the IR Remote app directory
+  ansible.builtin.file:
+    path: /usr/local/share/titan2-ir
+    state: directory
+    mode: '0755'
+- name: Install the IR Remote Lomiri app
+  ansible.builtin.copy:
+    src: "{{ item.src }}"
+    dest: "{{ item.dest }}"
+    mode: "{{ item.mode }}"
+  loop:
+    - { src: titan2-ir, dest: /usr/local/bin/titan2-ir, mode: '0755' }
+    - { src: Main.qml, dest: /usr/local/share/titan2-ir/Main.qml, mode: '0644' }
+    - { src: titan2-ir.desktop, dest: /usr/share/applications/titan2-ir.desktop, mode: '0644' }
+  loop_control:
+    label: "{{ item.dest }}"
+- name: Install the unit
+  ansible.builtin.copy:
+    src: titan2-native-pwm.service
+    dest: /etc/systemd/system/titan2-native-pwm.service
+    mode: '0644'
+- name: Create the boot targets' wants directories
+  ansible.builtin.file:
+    path: /etc/systemd/system/{{ item }}.wants
+    state: directory
+    mode: '0755'
+  loop: "{{ [native_pwm_target.stdout | trim, 'titan2-native.target'] | unique }}"
+- name: Load the module with the boot targets
+  ansible.builtin.file:
+    src: /etc/systemd/system/titan2-native-pwm.service
+    dest: /etc/systemd/system/{{ item }}.wants/titan2-native-pwm.service
+    state: link
+  loop: "{{ [native_pwm_target.stdout | trim, 'titan2-native.target'] | unique }}"
+# The first version of 2026-11-07 was titan2-irtx alone; titan2-pwm replaces it.
+- name: Remove the IR-only module of the first version
+  ansible.builtin.raw: >-
+    rm -f /etc/systemd/system/*.wants/titan2-native-ir.service /etc/systemd/system/titan2-native-ir.service
+    /usr/local/lib/titan2-native/titan2-irtx.ko &&
+    { ! [ -d /sys/module/titan2_irtx ] || rmmod titan2_irtx; }
+  changed_when: true
+- name: Reload systemd and load the module now
+  ansible.builtin.raw: >-
+    systemctl daemon-reload &&
+    {% if native_pwm_copied is changed %}( ! [ -d /sys/module/titan2_pwm ] || rmmod titan2_pwm ) && systemctl restart titan2-native-pwm.service{% else %}systemctl start titan2-native-pwm.service{% endif %} &&
+    test -c /dev/lirc0 &&
+    test -e /sys/class/leds/titan2::kbd_backlight/brightness
+  changed_when: true
+# A short burst that is no remote code: 1 ms of carrier, 1 ms off, 1 ms on. The module logs how many waves the
+# PWM channel sent; 1 of 1 means it read the whole buffer by DMA.
+- name: Send a burst as the session account
+  ansible.builtin.raw: >-
+    runuser -u t2-lomiri -- /usr/local/bin/ir raw 1000 1000 1000 &&
+    dmesg | grep 'titan2-irtx' | tail -1
+  register: native_pwm_burst
+  changed_when: false
+  failed_when: native_pwm_burst.rc != 0 or '1 of 1 wave sent' not in native_pwm_burst.stdout
+- name: Report
+  ansible.builtin.debug:
+    msg: "{{ native_pwm_burst.stdout_lines[-1] }}"

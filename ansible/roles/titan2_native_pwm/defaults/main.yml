@@ -1,0 +1,6 @@
+---
+native_repo_root: "{{ playbook_dir }}/../.."
+# Built by platform-driver/native-pwm/kernel/build.sh against the R89 SDK in the builder image; not in Git.
+native_pwm_dir: "{{ lookup('env', 'HOME') }}/.cache/titan2-native/pwm"
+native_pwm_module_sha256: 1773d8602d3b736fb7f2c326fb83abe5a73560a410c5a055c0cef1a9e3e58f14
+native_pwm_module: /usr/local/lib/titan2-native/titan2-pwm.ko

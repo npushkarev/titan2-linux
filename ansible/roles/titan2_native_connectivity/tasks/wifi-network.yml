@@ -1,0 +1,60 @@
+---
+# Adds one WPA2 network to NetworkManager on the phone from environment variables on this computer, so that neither
+# the name nor the password goes into Git, a command line or a log:
+#   TITAN2_WIFI_SSID=... TITAN2_WIFI_PSK=... ansible-playbook ... -e native_connectivity_wifi_network=true
+- name: Refuse without a network name and a password in the environment
+  ansible.builtin.assert:
+    that:
+      - lookup('env', 'TITAN2_WIFI_SSID') | length > 0
+      - lookup('env', 'TITAN2_WIFI_PSK') | length >= 8
+    quiet: true
+  no_log: true
+- name: Write the network's profile, readable by root only
+  ansible.builtin.copy:
+    dest: "/etc/NetworkManager/system-connections/titan2-wifi-{{ (lookup('env', 'TITAN2_WIFI_SSID') | hash('sha1'))[:8] }}.nmconnection"
+    owner: root
+    group: root
+    mode: '0600'
+    content: |
+      [connection]
+      id={{ lookup('env', 'TITAN2_WIFI_SSID') }}
+      uuid={{ ('titan2-wifi-' ~ lookup('env', 'TITAN2_WIFI_SSID')) | to_uuid }}
+      type=wifi
+      interface-name=wlan0
+      autoconnect=true
+
+      [wifi]
+      mode=infrastructure
+      ssid={{ lookup('env', 'TITAN2_WIFI_SSID') }}
+
+      [wifi-security]
+      key-mgmt=wpa-psk
+      psk={{ lookup('env', 'TITAN2_WIFI_PSK') }}
+
+      [ipv4]
+      method=auto
+
+      [ipv6]
+      method=disabled
+  no_log: true
+- name: Load the profile and connect
+  ansible.builtin.raw: |
+    nmcli connection reload
+    nmcli -w 45 connection up uuid {{ ('titan2-wifi-' ~ lookup('env', 'TITAN2_WIFI_SSID')) | to_uuid }} >/dev/null 2>&1
+    echo "connect rc=$?"
+  register: native_conn_wifi_up
+  changed_when: true
+- name: Check the link, the address, the route, DNS and the internet over Wi-Fi
+  ansible.builtin.raw: |
+    nmcli -t -f DEVICE,STATE device status | grep '^wlan0:'
+    ip -4 -o addr show wlan0 | grep -q ' inet ' && echo "wlan0 IPv4: yes" || echo "wlan0 IPv4: no"
+    ip -4 route show default | awk '{ d = "?"; m = "-"; for (i = 1; i < NF; i++) { if ($i == "dev") d = $(i + 1); if ($i == "metric") m = $(i + 1) } print "default route: " d " metric " m }'
+    resolvectl dns wlan0 2>/dev/null | grep -q '[0-9]' && echo "DNS servers on wlan0: yes" || echo "DNS servers on wlan0: no"
+    ping -I wlan0 -c 3 -W 3 1.1.1.1 >/dev/null 2>&1 && echo "ping over wlan0: ok" || echo "ping over wlan0: failed"
+    getent ahostsv4 ports.ubuntu.com >/dev/null && echo "name lookup: ok" || echo "name lookup: failed"
+    curl -sS -o /dev/null --interface wlan0 --max-time 20 -w 'https over wlan0: %{http_code}\n' https://ports.ubuntu.com/ 2>&1 | tail -n 1
+  register: native_conn_wifi_check
+  changed_when: false
+- name: Show it
+  ansible.builtin.debug:
+    msg: "{{ native_conn_wifi_up.stdout_lines + native_conn_wifi_check.stdout_lines }}"

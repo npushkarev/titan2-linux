@@ -1,0 +1,166 @@
+---
+# The Power app: a power profile for titan2-thermald and the screen's own switch-off.
+- name: Refuse any other device
+  ansible.builtin.assert:
+    that:
+      - native_expected_serial is match('^TITAN2[0-9A-Za-z]+$')
+- name: Create the directories
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    mode: '0755'
+  loop:
+    - /usr/local/share/titan2-power
+    - /usr/local/libexec/titan2-native
+    - /etc/systemd/system/titan2-thermald.service.d
+    - /etc/titan2-native
+    - "/var/lib/titan2-native-dev/{{ native_expected_release }}/work/titan2-mt6375-charger-dev"
+    - "/var/lib/titan2-native-dev/{{ native_expected_release }}/work/titan2-ocp81375-torch-dev"
+- name: Install the programs, the unit drop-in and the launcher entry
+  ansible.builtin.copy:
+    src: "{{ item.src }}"
+    dest: "{{ item.dest }}"
+    mode: "{{ item.mode }}"
+  loop:
+    - { src: titan2-power-profile, dest: /usr/local/sbin/titan2-power-profile, mode: '0755' }
+    - { src: titan2-power, dest: /usr/local/bin/titan2-power, mode: '0755' }
+    - { src: titan2-status, dest: /usr/local/bin/titan2-status, mode: '0755' }
+    - { src: titan2-torch, dest: /usr/local/sbin/titan2-torch, mode: '0755' }
+    - { src: titan2-hw-ctl, dest: /usr/local/sbin/titan2-hw-ctl, mode: '0755' }
+    - { src: Main.qml, dest: /usr/local/share/titan2-power/Main.qml, mode: '0644' }
+    - { src: titan2-power.desktop, dest: /usr/share/applications/titan2-power.desktop, mode: '0644' }
+    - { src: titan2-thermald-profile.conf, dest: /etc/systemd/system/titan2-thermald.service.d/profile.conf, mode: '0644' }
+  loop_control:
+    label: "{{ item.dest }}"
+- name: Let the session user change the profile, after sudo itself accepts the line
+  ansible.builtin.copy:
+    src: titan2-power.sudoers
+    dest: /etc/sudoers.d/zz-titan2-power  # after the rule that asks this user for a password: the last match wins
+    mode: '0440'
+    validate: /usr/sbin/visudo -cf %s
+- name: Apply the unit drop-in with the profile already chosen, or the fastest one
+  ansible.builtin.raw: |
+    set -e
+    systemctl daemon-reload
+    /usr/local/sbin/titan2-power-profile set "$(/usr/local/sbin/titan2-power-profile get)"
+    tr '\\0' ' ' < /proc/$(systemctl show -p MainPID --value titan2-thermald.service)/cmdline
+  register: native_power_profile
+  changed_when: true
+- name: Show the profile in use
+  ansible.builtin.debug:
+    msg: "{{ native_power_profile.stdout_lines }}"
+- name: Build MT6375 kernel charger module against running kernel SDK
+  delegate_to: localhost
+  ansible.builtin.command:
+    argv:
+      - "{{ native_repo_root }}/ansible/bin/titan2-native-build"
+      - "{{ native_expected_release }}"
+      - titan2-mt6375-charger-dev
+      - "{{ lookup('env', 'HOME') }}/.cache/titan2-native/{{ native_expected_release }}/titan2-mt6375-charger-dev"
+      - "{{ native_repo_root }}/platform-driver/native-charger/kernel/Makefile"
+      - "{{ native_repo_root }}/platform-driver/native-charger/kernel/mt6375-chg-core.h"
+      - "{{ native_repo_root }}/platform-driver/native-charger/kernel/mt6375-chg-core.c"
+      - "{{ native_repo_root }}/platform-driver/native-charger/kernel/titan2-mt6375-charger.c"
+  changed_when: true
+- name: Upload MT6375 kernel charger module
+  ansible.builtin.copy:
+    src: "{{ lookup('env', 'HOME') }}/.cache/titan2-native/{{ native_expected_release }}/titan2-mt6375-charger-dev/titan2-mt6375-charger-dev.ko"
+    dest: "/var/lib/titan2-native-dev/{{ native_expected_release }}/work/titan2-mt6375-charger-dev/titan2-mt6375-charger-dev.ko"
+    mode: '0644'
+  register: native_charger_ko
+- name: Install the Type-C tool, charger loader, charger daemon and its unit
+  ansible.builtin.copy:
+    src: "{{ item.src }}"
+    dest: "{{ item.dest }}"
+    mode: "{{ item.mode }}"
+  loop:
+    - { src: "{{ native_repo_root }}/platform-driver/native-typec/titan2-typec", dest: /usr/local/sbin/titan2-typec, mode: '0755' }
+    - { src: "{{ native_repo_root }}/platform-driver/native-charger/titan2-chargerd", dest: /usr/local/sbin/titan2-chargerd, mode: '0755' }
+    - { src: titan2-charger-load, dest: /usr/local/libexec/titan2-native/titan2-charger-load, mode: '0755' }
+    - { src: titan2-chargerd.service, dest: /etc/systemd/system/titan2-chargerd.service, mode: '0644' }
+  loop_control:
+    label: "{{ item.dest }}"
+- name: Load MT6375 kernel charger, start titan2-chargerd, and verify power_supply and IRQ
+  ansible.builtin.raw: |
+    set -eu
+    systemctl daemon-reload
+    systemctl enable titan2-chargerd.service
+    systemctl stop titan2-chargerd.service 2>/dev/null || true
+    adapter_path=$(ls -d /sys/bus/platform/devices/11280000.i2c/i2c-* 2>/dev/null | head -n 1 || true)
+    if [ -n "$adapter_path" ]; then
+      adapter=$(basename "$adapter_path")
+      bus_num=${adapter#i2c-}
+      if [ -e "/sys/bus/i2c/devices/${bus_num}-0034" ]; then
+        echo 0x34 > "/sys/bus/i2c/devices/${adapter}/delete_device"
+      fi
+    fi
+    if [ -d /sys/module/titan2_mt6375_charger_dev ]; then
+      rmmod titan2_mt6375_charger_dev
+    fi
+    systemctl start titan2-chargerd.service
+    sleep 3
+    systemctl is-active titan2-chargerd.service
+    test -d /sys/class/power_supply/titan2-charger
+    echo "PSY_ONLINE=$(cat /sys/class/power_supply/titan2-charger/online) STATUS=$(cat /sys/class/power_supply/titan2-charger/status) TYPE=$(cat /sys/class/power_supply/titan2-charger/usb_type) VBUS_UV=$(cat /sys/class/power_supply/titan2-charger/voltage_now) IBUS_UA=$(cat /sys/class/power_supply/titan2-charger/current_now)"
+    echo "IRQ_LINE=$(grep titan2-mt6375-chg /proc/interrupts || echo none)"
+    /usr/local/sbin/titan2-chargerd --status
+    dmesg | grep "titan2-mt6375-chg:" | tail -n 5
+  register: native_power_charger
+  changed_when: true
+- name: Show the charger's state
+  ansible.builtin.debug:
+    msg: "{{ native_power_charger.stdout_lines }}"
+- name: Build OCP81375 kernel torch LED module against running kernel SDK
+  delegate_to: localhost
+  ansible.builtin.command:
+    argv:
+      - "{{ native_repo_root }}/ansible/bin/titan2-native-build"
+      - "{{ native_expected_release }}"
+      - titan2-ocp81375-torch-dev
+      - "{{ lookup('env', 'HOME') }}/.cache/titan2-native/{{ native_expected_release }}/titan2-ocp81375-torch-dev"
+      - "{{ native_repo_root }}/platform-driver/native-torch/Makefile"
+      - "{{ native_repo_root }}/platform-driver/native-torch/ocp81375-core.h"
+      - "{{ native_repo_root }}/platform-driver/native-torch/ocp81375-core.c"
+      - "{{ native_repo_root }}/platform-driver/native-torch/titan2-ocp81375-torch.c"
+  changed_when: true
+- name: Upload OCP81375 kernel torch LED module
+  ansible.builtin.copy:
+    src: "{{ lookup('env', 'HOME') }}/.cache/titan2-native/{{ native_expected_release }}/titan2-ocp81375-torch-dev/titan2-ocp81375-torch-dev.ko"
+    dest: "/var/lib/titan2-native-dev/{{ native_expected_release }}/work/titan2-ocp81375-torch-dev/titan2-ocp81375-torch-dev.ko"
+    mode: '0644'
+- name: Install torch LED loader and systemd unit
+  ansible.builtin.copy:
+    src: "{{ item.src }}"
+    dest: "{{ item.dest }}"
+    mode: "{{ item.mode }}"
+  loop:
+    - { src: titan2-torch-load, dest: /usr/local/libexec/titan2-native/titan2-torch-load, mode: '0755' }
+    - { src: titan2-torch.service, dest: /etc/systemd/system/titan2-torch.service, mode: '0644' }
+  loop_control:
+    label: "{{ item.dest }}"
+- name: Load OCP81375 kernel torch LED driver and verify /sys/class/leds/titan2:torch
+  ansible.builtin.raw: |
+    set -eu
+    systemctl daemon-reload
+    systemctl enable titan2-torch.service
+    /usr/local/sbin/titan2-torch off >/dev/null 2>&1 || true
+    adapter_path=$(ls -d /sys/bus/platform/devices/11e01000.i2c/i2c-* 2>/dev/null | head -n 1 || true)
+    if [ -n "$adapter_path" ]; then
+      adapter=$(basename "$adapter_path")
+      bus_num=${adapter#i2c-}
+      if [ -e "/sys/bus/i2c/devices/${bus_num}-0063" ]; then
+        echo 0x63 > "/sys/bus/i2c/devices/${adapter}/delete_device"
+      fi
+    fi
+    if [ -d /sys/module/titan2_ocp81375_torch_dev ]; then
+      rmmod titan2_ocp81375_torch_dev
+    fi
+    systemctl restart titan2-torch.service
+    test -f /sys/class/leds/titan2:torch/brightness
+    echo "LED_MAX=$(cat /sys/class/leds/titan2:torch/max_brightness) BRIGHT=$(cat /sys/class/leds/titan2:torch/brightness) CLI=$(/usr/local/sbin/titan2-torch status)"
+    dmesg | grep "titan2-ocp81375" | tail -n 5
+  register: native_power_torch
+  changed_when: true
+- name: Show torch LED status
+  ansible.builtin.debug:
+    msg: "{{ native_power_torch.stdout_lines }}"

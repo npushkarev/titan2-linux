@@ -1,0 +1,69 @@
+#!/usr/bin/env python3
+"""Gives the Wi-Fi driver its NVRAM record, which it waits for before it will power on. One plain read from a read-only
+mount of nvdata, one write to /dev/wmtWifi, as stock's wlan_assistant does. It never opens the source for writing and
+refuses a source mounted writable, because nvdata holds calibration that cannot be recovered. The record holds the MAC
+address, so nothing here prints any of it.
+    titan2-wifi-nvram NVDATA_ROOT            push it
+    titan2-wifi-nvram --check NVDATA_ROOT    only say whether it looks right: its size and whether an address is set"""
+import os
+import sys
+
+RECORD = 'APCFG/APRDEB/WIFI'
+DEVICE = '/dev/wmtWifi'
+PREFIX = b'WR-BUF:NVRAM'
+MAX_SIZE = 8192  # the driver's g_aucNvram
+MAC_OFFSET = 4
+
+
+class Refused(Exception):
+    pass
+
+
+def read_record(root):
+    if not os.statvfs(root).f_flag & os.ST_RDONLY:
+        raise Refused('the source is not mounted read-only')
+    fd = os.open(os.path.join(root, RECORD), os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
+    try:
+        data = os.read(fd, MAX_SIZE + 3)
+    finally:
+        os.close(fd)
+    # The file can carry two checksum bytes after whole 256-byte blocks. wlan_assistant drops them.
+    if len(data) % 256:
+        data = data[:-2]
+    if not data or len(data) % 256 or len(data) > MAX_SIZE:
+        raise Refused('the record has an unexpected size: %d' % len(data))
+    return data
+
+
+def push(data, device=DEVICE):
+    fd = os.open(device, os.O_WRONLY | os.O_CLOEXEC)
+    try:
+        # One write is one command to the driver, so no retry and no second part.
+        if os.write(fd, PREFIX + data) != len(PREFIX) + len(data):
+            raise Refused('the driver took part of the record')
+    finally:
+        os.close(fd)
+
+
+def main(argv):
+    check = '--check' in argv
+    args = [a for a in argv if a != '--check']
+    if len(args) != 1:
+        print(__doc__, file=sys.stderr)
+        return 2
+    try:
+        data = read_record(args[0])
+        if check:
+            mac = data[MAC_OFFSET:MAC_OFFSET + 6]
+            print('size %d, address %s' % (len(data), 'set' if any(mac) and mac != b'\xff' * 6 else 'empty'))
+        else:
+            push(data)
+    except (OSError, Refused) as e:
+        # OSError's text names the path and an errno, and Refused's are above. Neither carries data from the record.
+        print('titan2-wifi-nvram: %s' % e, file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))

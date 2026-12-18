@@ -1,0 +1,227 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""The flashlight: OCP81375 LED driver at 0x63 on the keyboard's I2C bus, enable pin GPIO 72.
+
+  titan2-torch on       light LED 1 in torch mode; goes out by itself after ten minutes
+  titan2-torch off
+  titan2-torch status   prints on or off
+
+"on" leaves a small process holding the enable pin. Torch mode only, at about 90 mA: the
+flash registers and the strobe pin are never touched. Register map as the LM3644, which the
+chip's reset values match (01=80 03=bf 05=bf 08=1a), device id 0x3a."""
+import ctypes
+import fcntl
+import glob
+import os
+import signal
+import sys
+import time
+
+PID = '/run/titan2-torch.pid'
+LED_BRIGHTNESS = '/sys/class/leds/titan2:torch/brightness'
+BUS = '/sys/bus/platform/devices/11e01000.i2c'
+ADDRESS, GPIO = 0x63, 72
+ENABLE, TORCH1, DEVICE_ID = 0x01, 0x05, 0x0c
+LEVEL = 0x40                    # about 90 mA
+LIMIT_S = 600
+
+
+class Attr(ctypes.Structure):
+    _fields_ = [('id', ctypes.c_uint32), ('padding', ctypes.c_uint32), ('value', ctypes.c_uint64)]
+
+
+class CfgAttr(ctypes.Structure):
+    _fields_ = [('attr', Attr), ('mask', ctypes.c_uint64)]
+
+
+class Cfg(ctypes.Structure):
+    _fields_ = [('flags', ctypes.c_uint64), ('num_attrs', ctypes.c_uint32), ('padding', ctypes.c_uint32 * 5),
+                ('attrs', CfgAttr * 10)]
+
+
+class Req(ctypes.Structure):
+    _fields_ = [('offsets', ctypes.c_uint32 * 64), ('consumer', ctypes.c_char * 32), ('config', Cfg),
+                ('num_lines', ctypes.c_uint32), ('event_buffer_size', ctypes.c_uint32),
+                ('padding', ctypes.c_uint32 * 5), ('fd', ctypes.c_int32)]
+
+
+class Vals(ctypes.Structure):
+    _fields_ = [('bits', ctypes.c_uint64), ('mask', ctypes.c_uint64)]
+
+
+class Msg(ctypes.Structure):
+    _fields_ = [('addr', ctypes.c_uint16), ('flags', ctypes.c_uint16), ('len', ctypes.c_uint16),
+                ('buf', ctypes.POINTER(ctypes.c_uint8))]
+
+
+class Rdwr(ctypes.Structure):
+    _fields_ = [('msgs', ctypes.POINTER(Msg)), ('nmsgs', ctypes.c_uint32)]
+
+
+def gpio_ioctl(number, size):
+    return (3 << 30) | (size << 16) | (0xB4 << 8) | number
+
+
+def running():
+    try:
+        with open(PID) as stream:
+            pid = int(stream.read().strip())
+        with open('/proc/%d/cmdline' % pid, 'rb') as stream:
+            return pid if b'titan2-torch' in stream.read() else None
+    except (OSError, ValueError):
+        return None
+
+
+def hold():
+    """Light the LED and stay until told to stop or the limit passes; always leave it dark."""
+    chip = None
+    line_fd = None
+    device = None
+    try:
+        chip = os.open('/dev/gpiochip0', os.O_RDWR | os.O_CLOEXEC)
+        request = Req()
+        request.offsets[0] = GPIO
+        request.consumer = b'titan2-torch'
+        request.num_lines = 1
+        request.config.flags = 1 << 3                       # output
+        request.config.num_attrs = 1
+        request.config.attrs[0].attr.id = 2                 # output values
+        request.config.attrs[0].attr.value = 1
+        request.config.attrs[0].mask = 1
+        fcntl.ioctl(chip, gpio_ioctl(0x07, ctypes.sizeof(Req)), request)
+        line_fd = request.fd
+        names = glob.glob(BUS + '/i2c-*')
+        if len(names) != 1:
+            raise OSError('no keyboard I2C adapter')
+        device = open('/dev/' + os.path.basename(names[0]), 'r+b', buffering=0)
+
+        def read(register):
+            out, back = (ctypes.c_uint8 * 1)(register), (ctypes.c_uint8 * 1)()
+            fcntl.ioctl(device, 0x0707, Rdwr((Msg * 2)(Msg(ADDRESS, 0, 1, out), Msg(ADDRESS, 1, 1, back)), 2))
+            return back[0]
+
+        def write(register, value):
+            fcntl.ioctl(device, 0x0707, Rdwr((Msg * 1)(Msg(ADDRESS, 0, 2, (ctypes.c_uint8 * 2)(register, value))), 1))
+
+        stop = []
+        signal.signal(signal.SIGTERM, lambda *_: stop.append(1))
+        signal.signal(signal.SIGINT, lambda *_: stop.append(1))
+        time.sleep(0.02)
+        if read(DEVICE_ID) != 0x3a:
+            raise OSError('the chip at 0x63 is not the expected LED driver')
+        write(TORCH1, LEVEL)
+        write(ENABLE, (read(ENABLE) & 0xf0) | 0x09)     # torch mode, LED 1
+        end = time.monotonic() + LIMIT_S
+        while not stop and time.monotonic() < end:
+            time.sleep(0.2)
+    finally:
+        if device is not None:
+            try:
+                out, back = (ctypes.c_uint8 * 1)(ENABLE), (ctypes.c_uint8 * 1)()
+                fcntl.ioctl(device, 0x0707, Rdwr((Msg * 2)(Msg(ADDRESS, 0, 1, out), Msg(ADDRESS, 1, 1, back)), 2))
+                fcntl.ioctl(
+                    device, 0x0707,
+                    Rdwr((Msg * 1)(Msg(ADDRESS, 0, 2, (ctypes.c_uint8 * 2)(ENABLE, back[0] & 0xf0))), 1),
+                )
+            except OSError:
+                pass
+            try:
+                device.close()
+            except OSError:
+                pass
+        if line_fd is not None and line_fd >= 0:
+            try:
+                low = Vals()
+                low.bits, low.mask = 0, 1
+                fcntl.ioctl(line_fd, gpio_ioctl(0x0F, ctypes.sizeof(Vals)), low)
+            except OSError:
+                pass
+            try:
+                os.close(line_fd)
+            except OSError:
+                pass
+        if chip is not None:
+            try:
+                os.close(chip)
+            except OSError:
+                pass
+        try:
+            os.unlink(PID)
+        except OSError:
+            pass
+
+
+def kernel_led_available():
+    return os.path.exists(LED_BRIGHTNESS)
+
+
+def kernel_led_read():
+    with open(LED_BRIGHTNESS, encoding='utf-8') as stream:
+        return int(stream.read().strip())
+
+
+def kernel_led_write(value):
+    with open(LED_BRIGHTNESS, 'w', encoding='utf-8') as stream:
+        stream.write('%d\n' % value)
+
+
+def main(argv=None):
+    command = (sys.argv[1:] if argv is None else list(argv)) or ['']
+    if kernel_led_available():
+        if command == ['status']:
+            print('on' if kernel_led_read() > 0 else 'off')
+            return 0
+        if command == ['off']:
+            kernel_led_write(0)
+            print('off')
+            return 0
+        if command and command[0] == 'on' and len(command) <= 2:
+            level = LEVEL
+            if len(command) == 2:
+                try:
+                    level = max(1, min(LEVEL, int(command[1])))
+                except ValueError:
+                    print(__doc__, file=sys.stderr)
+                    return 2
+            kernel_led_write(level)
+            print('on' if kernel_led_read() > 0 else 'off')
+            return 0 if kernel_led_read() > 0 else 1
+        print(__doc__, file=sys.stderr)
+        return 2
+    if command == ['status']:
+        print('on' if running() else 'off')
+        return 0
+    if command == ['off']:
+        pid = running()
+        if pid:
+            os.kill(pid, signal.SIGTERM)
+            for _ in range(30):
+                if not running():
+                    break
+                time.sleep(0.1)
+        print('off')
+        return 0
+    if command == ['on']:
+        if not running():
+            if os.fork() == 0:
+                os.setsid()
+                null = os.open('/dev/null', os.O_RDWR | os.O_CLOEXEC)
+                for fd in (0, 1, 2):
+                    os.dup2(null, fd)
+                if null > 2:
+                    os.close(null)
+                with open(PID, 'w') as stream:
+                    stream.write(str(os.getpid()))
+                try:
+                    hold()
+                finally:
+                    os._exit(0)
+            time.sleep(0.4)
+        print('on' if running() else 'off')
+        return 0 if running() else 1
+    print(__doc__, file=sys.stderr)
+    return 2
+
+
+if __name__ == '__main__':
+    sys.exit(main())

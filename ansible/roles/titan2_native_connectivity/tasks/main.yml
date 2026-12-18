@@ -1,0 +1,169 @@
+---
+- name: Refuse any other device or an unknown stage
+  ansible.builtin.assert:
+    that:
+      - native_expected_serial is match('^TITAN2[0-9A-Za-z]+$')
+      - native_identity_command is string
+      - native_connectivity_stage in native_connectivity_stages
+  tags: [always]
+- name: Check device identity
+  ansible.builtin.raw: "{{ native_identity_command }}"
+  register: native_conn_identity
+  changed_when: false
+  failed_when: >-
+    native_conn_identity.rc != 0 or
+    'NATIVE_RAM_SSH_IDENTITY_OK' not in native_conn_identity.stdout
+  tags: [always]
+- name: Check the modules on this computer
+  delegate_to: localhost
+  ansible.builtin.stat:
+    path: "{{ native_connectivity_dir }}/connectivity-modules-{{ native_expected_release }}.tar.gz"
+    checksum_algorithm: sha256
+  register: native_conn_archive
+  failed_when: >-
+    not native_conn_archive.stat.exists or
+    native_conn_archive.stat.checksum != native_connectivity_modules_sha256
+- name: Check the configuration files on this computer
+  delegate_to: localhost
+  ansible.builtin.stat:
+    path: "{{ native_connectivity_dir }}/cfg/{{ item.key }}"
+    checksum_algorithm: sha256
+  loop: "{{ native_connectivity_cfg | dict2items }}"
+  loop_control:
+    label: "{{ item.key }}"
+  register: native_conn_cfg_local
+  failed_when: not native_conn_cfg_local.stat.exists or native_conn_cfg_local.stat.checksum != item.value
+- name: Install the configuration files
+  ansible.builtin.copy:
+    src: "{{ native_connectivity_dir }}/cfg/{{ item.key }}"
+    dest: /lib/firmware/{{ item.key }}
+    mode: '0644'
+  loop: "{{ native_connectivity_cfg | dict2items }}"
+  loop_control:
+    label: "{{ item.key }}"
+# /usr/local/libexec/titan2-native is shared: the desktop session runs lomiri-session from it as t2-lomiri, so it
+# stays 0755 as the other roles make it. On 2026-11-07 a 0700 here kept Lomiri from starting after a reboot.
+- name: Create the directories
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    state: directory
+    mode: "{{ item.mode }}"
+  loop:
+    - { path: "{{ native_kernel_root }}/work/titan2-connectivity", mode: '0700' }
+    - { path: /usr/local/libexec/titan2-native, mode: '0755' }
+- name: Install the NVRAM pusher
+  ansible.builtin.copy:
+    src: "{{ native_repo_root }}/platform-driver/native-connectivity/owner/titan2-wifi-nvram"
+    dest: /usr/local/libexec/titan2-native/titan2-wifi-nvram
+    mode: '0700'
+- name: Unpack the modules
+  ansible.builtin.unarchive:
+    src: "{{ native_conn_archive.stat.path }}"
+    dest: "{{ native_kernel_root }}/work/titan2-connectivity"
+- name: Read the PMIC write counter before loading
+  ansible.builtin.raw: cat /sys/module/t2_conn_plat/parameters/writes 2>/dev/null || echo 0
+  register: native_conn_writes_before
+  changed_when: false
+- name: Load the stage
+  ansible.builtin.raw: |
+    set -u
+    dir={{ native_kernel_root | quote }}/work/titan2-connectivity
+    echo "titan2-connectivity: stage {{ native_connectivity_stage }} begins" > /dev/kmsg
+    for m in {{ native_connectivity_stages[native_connectivity_stage] | map('quote') | join(' ') }}; do
+      if [ -d "/sys/module/$(printf %s "$m" | tr - _)" ]; then
+        echo "$m: already loaded"
+      elif insmod "$dir/$m.ko" $( [ "$m" = t2-conn-plat ] && echo {{ native_connectivity_plat_params | quote }} ); then
+        echo "$m: loaded"
+      else
+        echo "$m: insmod failed"
+        exit 1
+      fi
+    done
+  register: native_conn_load
+  changed_when: "': loaded' in native_conn_load.stdout"
+  failed_when: native_conn_load.rc != 0
+- name: Read what the kernel said and the PMIC counters
+  ansible.builtin.raw: |
+    for c in reads writes refused; do
+      printf '%s=%s ' "$c" "$(cat /sys/module/t2_conn_plat/parameters/$c 2>/dev/null || echo none)"
+    done
+    echo
+    dmesg | awk '/titan2-connectivity: stage .* begins/ { out = "" } { out = out $0 "\n" } END { printf "%s", out }' |
+      sed -E 's/([0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}/<address>/g' | tail -n 80
+    echo "tainted=$(cat /proc/sys/kernel/tainted)"
+  register: native_conn_report
+  changed_when: false
+- name: Show it
+  ansible.builtin.debug:
+    msg: "{{ native_conn_load.stdout_lines + native_conn_report.stdout_lines }}"
+- name: Refuse a PMIC write while loading modules, which must leave the chip as it was
+  ansible.builtin.assert:
+    that:
+      - (native_conn_report.stdout | regex_search('writes=([0-9]+)', '\\1') | first | int) == (native_conn_writes_before.stdout | trim | int)
+      - "'refused=0 ' in native_conn_report.stdout"
+    fail_msg: Loading the modules wrote to the PMIC or tried to. Do not go on, and read the kernel log above.
+  when: "'writes=none' not in native_conn_report.stdout"
+- name: Power Wi-Fi on
+  when: native_connectivity_wifi_power == 'on'
+  block:
+    - name: Refuse without the owner's yes or before everything is loaded
+      ansible.builtin.assert:
+        that:
+          - native_connectivity_power_confirmed | bool
+          - native_connectivity_stage == 'all'
+        fail_msg: >-
+          Powering the chip needs native_connectivity_stage=all, so that Bluetooth has registered for the
+          pre-calibration, and -e native_connectivity_power_confirmed=true, given only on the owner's yes.
+    - name: Refuse a conninfra that loaded with another configuration
+      ansible.builtin.raw: dmesg | grep -o 'Init g_pre_cal_mode = [0-9]*' | tail -n 1
+      register: native_conn_precal_mode
+      changed_when: false
+      failed_when: native_conn_precal_mode.stdout | trim != 'Init g_pre_cal_mode = 0'
+    - name: Push the NVRAM record from the read-only mount, let the pre-calibration run, then switch Wi-Fi on
+      ansible.builtin.raw: |
+        set -u
+        if [ -e /sys/class/net/wlan0 ]; then echo "wlan0 is already there"; exit 0; fi
+        echo "titan2-connectivity: wifi power on begins" > /dev/kmsg
+        /usr/bin/python3 -I -B /usr/local/libexec/titan2-native/titan2-wifi-nvram {{ native_connectivity_nvdata | quote }} || exit 1
+        # Registering Wi-Fi next to Bluetooth starts the pre-calibration, which powers both radios once and then off.
+        i=0
+        while [ $i -lt 60 ] && ! dmesg | awk '/titan2-connectivity: wifi power on begins/ { s = 1 } s' |
+            grep -q 'pre_cal_work_handler\] \[pre_cal\]\[ret='; do sleep 1; i=$((i + 1)); done
+        echo "pre-calibration: $(dmesg | grep -o 'pre_cal_work_handler\] \[pre_cal\]\[ret=[-0-9]*' | tail -n 1) after ${i} s"
+        echo 1 > /dev/wmtWifi || { echo "the write to /dev/wmtWifi failed"; exit 1; }
+        i=0
+        while [ $i -lt 30 ] && [ ! -e /sys/class/net/wlan0 ]; do sleep 1; i=$((i + 1)); done
+        if [ -e /sys/class/net/wlan0 ]; then echo "wlan0 appeared after ${i} s"; else echo "no wlan0 after 30 s"; fi
+      register: native_conn_power
+      changed_when: true
+      failed_when: native_conn_power.rc != 0
+    - name: Read what the kernel said, the PMIC counters and the modem
+      ansible.builtin.raw: |
+        for c in reads writes refused; do
+          printf '%s=%s ' "$c" "$(cat /sys/module/t2_conn_plat/parameters/$c)"
+        done
+        echo
+        dmesg | awk '/titan2-connectivity: wifi power on begins/ { out = "" } { out = out $0 "\n" } END { printf "%s", out }' |
+          sed -E 's/([0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}/<address>/g' | tail -n 120
+        ip -br link show wlan0 2>/dev/null | awk '{ print "wlan0 state " $2 }'
+        echo "modem: $(systemctl is-active titan2-modem.service)"
+      register: native_conn_power_report
+      changed_when: false
+    - name: Show it
+      ansible.builtin.debug:
+        msg: "{{ native_conn_power.stdout_lines + native_conn_power_report.stdout_lines }}"
+- name: Let NetworkManager run the Wi-Fi station
+  ansible.builtin.include_tasks: networkmanager.yml
+  when: native_connectivity_networkmanager | bool
+  tags: [wifi-ssh-only]
+- name: Add a Wi-Fi network from this computer's environment
+  ansible.builtin.include_tasks: wifi-network.yml
+  when: native_connectivity_wifi_network | bool
+- name: Bring Wi-Fi up at every boot
+  ansible.builtin.include_tasks: boot.yml
+  when: native_connectivity_boot | bool
+  tags: [boot-scripts]
+- name: Bring Bluetooth up, now and at every boot
+  ansible.builtin.include_tasks: bluetooth.yml
+  when: native_connectivity_bluetooth | bool
+  tags: [bluetooth-unit, bluetooth-bridge]

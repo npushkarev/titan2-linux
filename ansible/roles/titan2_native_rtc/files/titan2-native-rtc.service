@@ -1,0 +1,15 @@
+[Unit]
+Description=Titan 2 MT6685 hardware RTC (/dev/rtc0)
+DefaultDependencies=no
+After=local-fs.target
+Before=titan2-native-connectivity.service titan2-native-lomiri.service shutdown.target
+Conflicts=shutdown.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/libexec/titan2-native/titan2-rtc-bringup
+ExecStop=/usr/local/libexec/titan2-native/titan2-rtc-bringup --save
+
+[Install]
+WantedBy=titan2-native.target

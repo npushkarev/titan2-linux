@@ -1,0 +1,446 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""ir: send infrared remote-control codes from the Titan 2 IR transmitter.
+
+  ir tv-lg power                  ready TV button (ir --list shows all presets)
+  ir nec 0x04 0x08                NEC: address, command
+  ir necext 0x00 0xBF 0x0D        NECext: addr_lo, addr_hi, command
+  ir samsung 0x07 0x02            Samsung32: address, command
+  ir sony 0x01 0x15               Sony SIRC-12: address (5-bit), command (7-bit)
+  ir rc5 0x00 0x0C [0|1]          Philips RC5/RC5X: address (5-bit), command (7-bit), [toggle]
+  ir panasonic 128 0 61           Panasonic Kaseikyo: device, subdevice, command
+  ir coolix-ac on cool 22 auto    Coolix/Midea/Ballu AC: on MODE TEMP FAN | off|swing|turbo|led|sleep
+  ir gree-ac on cool 22 auto      Gree/C&H AC: on MODE TEMP FAN [swing] [turbo] | off
+  ir raw 9000 4500 560 ...        raw mark/space durations in microseconds
+
+Options:
+  --repeat N     send the frame N times (1..20; Sony defaults to 3)
+  --carrier HZ   set carrier frequency in Hz (30000..60000)
+  --toggle 0|1   RC5 toggle bit (for tv-philips or rc5)
+  --list, -l     print all built-in presets and commands
+
+The transmitter is /dev/lirc0: on the native kernel the titan2-pwm module
+(platform-driver/native-pwm), which like the vendor mtk_irtx_pwm refuses a frame
+until a duty cycle is set, so the duty cycle goes in first.
+"""
+import array
+import fcntl
+import os
+import struct
+import sys
+import time
+
+DEVICE = "/dev/lirc0"
+SET_SEND_CARRIER = 0x40046913
+SET_SEND_DUTY_CYCLE = 0x40046915
+GAP_S = 0.04
+MAX_PULSES = 1024
+MAX_TOTAL_US = 2000000
+
+# Standard TV maker code sets (verified against probonopd/irdb).
+BUTTONS = {
+    "tv-lg": {
+        "power": 0x08, "vol+": 0x02, "vol-": 0x03, "ch+": 0x00, "ch-": 0x01,
+        "mute": 0x09, "input": 0x0B, "menu": 0x43, "ok": 0x44,
+        "up": 0x40, "down": 0x41, "left": 0x07, "right": 0x06,
+        "back": 0x28, "home": 0x7C, "exit": 0x5B,
+        "0": 0x10, "1": 0x11, "2": 0x12, "3": 0x13, "4": 0x14,
+        "5": 0x15, "6": 0x16, "7": 0x17, "8": 0x18, "9": 0x19,
+        "play": 0xB0, "pause": 0xBA, "stop": 0xB1,
+    },
+    "tv-samsung": {
+        "power": 0x02, "vol+": 0x07, "vol-": 0x0B, "ch+": 0x12, "ch-": 0x10,
+        "mute": 0x0F, "input": 0x01, "menu": 0x1A, "ok": 0x68,
+        "up": 0x60, "down": 0x61, "left": 0x65, "right": 0x62,
+        "back": 0x58, "home": 0x79, "exit": 0x2D,
+        "0": 0x11, "1": 0x04, "2": 0x05, "3": 0x06, "4": 0x08,
+        "5": 0x09, "6": 0x0A, "7": 0x0C, "8": 0x0D, "9": 0x0E,
+        "play": 0x47, "pause": 0x4A, "stop": 0x46,
+    },
+    "tv-sony": {
+        "power": 0x15, "vol+": 0x12, "vol-": 0x13, "ch+": 0x10, "ch-": 0x11,
+        "mute": 0x14, "input": 0x25, "menu": 0x60, "ok": 0x65,
+        "up": 0x74, "down": 0x75, "left": 0x34, "right": 0x33,
+        "back": 0x62, "home": 0x60, "exit": 0x62,
+        "0": 0x09, "1": 0x00, "2": 0x01, "3": 0x02, "4": 0x03,
+        "5": 0x04, "6": 0x05, "7": 0x06, "8": 0x07, "9": 0x08,
+    },
+    "tv-hisense": {
+        "power": 0x0D, "vol+": 0x44, "vol-": 0x43, "ch+": 0x4A, "ch-": 0x4B,
+        "mute": 0x0E, "input": 0x12, "menu": 0x14, "ok": 0x15,
+        "up": 0x16, "down": 0x17, "left": 0x19, "right": 0x18,
+        "back": 0x48, "home": 0x14, "exit": 0x49,
+        "0": 0x00, "1": 0x01, "2": 0x02, "3": 0x03, "4": 0x04,
+        "5": 0x05, "6": 0x06, "7": 0x07, "8": 0x08, "9": 0x09,
+    },
+    "tv-xiaomi": {
+        "power": 0x08, "vol+": 0x02, "vol-": 0x03, "ch+": 0x00, "ch-": 0x01,
+        "mute": 0x09, "input": 0x0B, "menu": 0x12, "ok": 0x13,
+        "up": 0x10, "down": 0x11, "left": 0x15, "right": 0x16,
+        "back": 0x18, "home": 0x12, "exit": 0x18,
+        "0": 0x10, "1": 0x11, "2": 0x12, "3": 0x13, "4": 0x14,
+        "5": 0x15, "6": 0x16, "7": 0x17, "8": 0x18, "9": 0x19,
+    },
+    "tv-philips": {
+        "power": 0x0C, "vol+": 0x10, "vol-": 0x11, "ch+": 0x20, "ch-": 0x21,
+        "mute": 0x0D, "input": 0x38, "menu": 0x52, "ok": 0x57,
+        "up": 0x50, "down": 0x51, "left": 0x55, "right": 0x56,
+        "back": 0x2F, "home": 0x52, "exit": 0x53,
+        "0": 0x00, "1": 0x01, "2": 0x02, "3": 0x03, "4": 0x04,
+        "5": 0x05, "6": 0x06, "7": 0x07, "8": 0x08, "9": 0x09,
+    },
+    "tv-toshiba": {
+        "power": 0x12, "vol+": 0x1A, "vol-": 0x1E, "ch+": 0x1B, "ch-": 0x1F,
+        "mute": 0x10, "input": 0x0F, "menu": 0x80, "ok": 0x17,
+        "up": 0x1B, "down": 0x1F, "left": 0x1E, "right": 0x1A,
+        "back": 0x58, "home": 0x80, "exit": 0x58,
+        "0": 0x00, "1": 0x01, "2": 0x02, "3": 0x03, "4": 0x04,
+        "5": 0x05, "6": 0x06, "7": 0x07, "8": 0x08, "9": 0x09,
+    },
+    "tv-panasonic": {
+        "power": 61, "vol+": 32, "vol-": 33, "ch+": 52, "ch-": 53,
+        "mute": 50, "input": 5, "menu": 82, "ok": 73,
+        "up": 74, "down": 75, "left": 78, "right": 79,
+        "back": 212, "home": 82, "exit": 211,
+        "0": 25, "1": 16, "2": 17, "3": 18, "4": 19,
+        "5": 20, "6": 21, "7": 22, "8": 23, "9": 24,
+    },
+}
+
+# (protocol, address_or_tuple)
+ADDRESS = {
+    "tv-lg": ("nec", 0x04),
+    "tv-samsung": ("samsung", 0x07),
+    "tv-sony": ("sony", 0x01),
+    "tv-hisense": ("necext", (0x00, 0xBF)),
+    "tv-xiaomi": ("nec", 0x04),
+    "tv-philips": ("rc5", 0x00),
+    "tv-toshiba": ("nec", 0x40),
+    "tv-panasonic": ("panasonic", (128, 0)),
+}
+
+CARRIER_BY_PROTOCOL = {
+    "nec": 38000,
+    "necext": 38000,
+    "samsung": 38000,
+    "sony": 40000,
+    "rc5": 36000,
+    "panasonic": 36700,
+    "coolix-ac": 38000,
+    "gree-ac": 38000,
+    "raw": 38000,
+}
+
+# Coolix (Midea / Ballu / Electrolux / Carrier / Comfee) split AC constants
+# verified against IRremoteESP8266 ir_Coolix.h / ir_Coolix.cpp.
+COOLIX_FIXED = {
+    "off": 0xB27BE0,
+    "swing": 0xB26BE0,
+    "turbo": 0xB5F5A2,
+    "led": 0xB5F5A5,
+    "sleep": 0xB2E003,
+}
+COOLIX_TEMP_MAP = (0x0, 0x1, 0x3, 0x2, 0x6, 0x7, 0x5, 0x4, 0xC, 0xD, 0x9, 0x8, 0xA, 0xB)
+COOLIX_FAN_MAP = {"auto": 0b101, "min": 0b100, "med": 0b010, "max": 0b001}
+COOLIX_MODES = ("cool", "heat", "dry", "fan", "auto")
+
+# Gree / Cooper&Hunter / Tosot split AC constants (YAW1F default model)
+# verified against IRremoteESP8266 ir_Gree.h / ir_Gree.cpp.
+GREE_MODE_MAP = {"auto": 0, "cool": 1, "dry": 2, "fan": 3, "heat": 4}
+GREE_FAN_MAP = {"auto": 0, "min": 1, "med": 2, "max": 3}
+
+
+def bits(values, mark=560, one_space=1690, zero_space=560):
+    out = []
+    for byte in values:
+        for i in range(8):
+            out += [mark, one_space if (byte >> i) & 1 else zero_space]
+    return out
+
+
+def bits_msb(values, mark=552, one_space=1656, zero_space=552):
+    out = []
+    for byte in values:
+        for i in range(7, -1, -1):
+            out += [mark, one_space if (byte >> i) & 1 else zero_space]
+    return out
+
+
+def nec(address, command):
+    return [9000, 4500, *bits([address, address ^ 0xFF, command, command ^ 0xFF]), 560]
+
+
+def necext(addr_lo, addr_hi, command):
+    return [9000, 4500, *bits([addr_lo, addr_hi, command, command ^ 0xFF]), 560]
+
+
+def samsung(address, command):
+    return [4500, 4500, *bits([address, address, command, command ^ 0xFF]), 560]
+
+
+def sony(address, command):
+    """Sony SIRC 12-bit: 2400 us header, 7-bit command LSB first, 5-bit address LSB first."""
+    if not (0 <= address <= 0x1F and 0 <= command <= 0x7F):
+        raise ValueError("sony SIRC-12 takes 5-bit address (0..0x1f) and 7-bit command (0..0x7f)")
+    out = [2400]
+    word = (command & 0x7F) | ((address & 0x1F) << 7)
+    for i in range(12):
+        out += [600, 1200 if (word >> i) & 1 else 600]
+    return out
+
+
+def rc5(address, command, toggle=0):
+    """Philips RC5/RC5X Manchester bi-phase (889 us half-bit, 36 kHz)."""
+    if not (0 <= address <= 0x1F and 0 <= command <= 0x7F):
+        raise ValueError("rc5 takes 5-bit address (0..0x1f) and 7-bit command (0..0x7f)")
+    if toggle not in (0, 1):
+        raise ValueError("rc5 toggle must be 0 or 1")
+    unit = 889
+    s2 = 1 if command < 64 else 0
+    word = (1 << 13) | (s2 << 12) | (toggle << 11) | (address << 6) | (command & 0x3F)
+    segments = []
+    for i in range(13, -1, -1):
+        bit = (word >> i) & 1
+        # RC5 Manchester: 1 = space then mark, 0 = mark then space.
+        pair = ((0, unit), (1, unit)) if bit else ((1, unit), (0, unit))
+        for level, dur in pair:
+            if not segments:
+                if level == 0:
+                    continue  # Drop leading space of start bit S1.
+                segments.append([level, dur])
+            elif segments[-1][0] == level:
+                segments[-1][1] += dur
+            else:
+                segments.append([level, dur])
+    if segments and segments[-1][0] == 0:
+        segments.pop()  # LIRC TX frames must end on a mark (odd count).
+    return [dur for _, dur in segments]
+
+
+def panasonic(device, subdevice, command):
+    """Panasonic Kaseikyo 48-bit (36.7 kHz): OEM 0x02 0x20 + dev + sub + cmd + xor."""
+    checksum = (device ^ subdevice ^ command) & 0xFF
+    payload = [0x02, 0x20, device, subdevice, command, checksum]
+    return [3456, 1728, *bits(payload, mark=432, one_space=1296, zero_space=432), 432]
+
+
+def coolix_word(mode, temp, fan):
+    """Build 24-bit Coolix state word (IRremoteESP8266 CoolixProtocol)."""
+    if mode not in COOLIX_MODES:
+        raise ValueError(f"coolix-ac mode must be one of: {' '.join(COOLIX_MODES)}")
+    if fan not in COOLIX_FAN_MAP:
+        raise ValueError(f"coolix-ac fan must be one of: {' '.join(COOLIX_FAN_MAP)}")
+    if not 17 <= temp <= 30:
+        raise ValueError("coolix-ac temperature must be 17..30")
+    temp_nibble = COOLIX_TEMP_MAP[temp - 17]
+    if mode == "cool":
+        mode_bits, fan_bits = 0b00, COOLIX_FAN_MAP[fan]
+    elif mode == "heat":
+        mode_bits, fan_bits = 0b11, COOLIX_FAN_MAP[fan]
+    elif mode == "auto":
+        mode_bits, fan_bits = 0b10, 0b000
+    elif mode == "dry":
+        mode_bits, fan_bits = 0b01, 0b000
+    else:  # fan only
+        mode_bits, fan_bits, temp_nibble = 0b01, COOLIX_FAN_MAP[fan], 0xE
+    return (0xB2 << 16) | (fan_bits << 13) | (0x1F << 8) | (temp_nibble << 4) | (mode_bits << 2)
+
+
+def coolix_encode(word24):
+    """Encode 24-bit Coolix command into dual-packet mark/space pulses."""
+    b2 = (word24 >> 16) & 0xFF
+    b1 = (word24 >> 8) & 0xFF
+    b0 = word24 & 0xFF
+    wire = [b2, b2 ^ 0xFF, b1, b1 ^ 0xFF, b0, b0 ^ 0xFF]
+    packet = [4692, 4416, *bits_msb(wire, mark=552, one_space=1656, zero_space=552), 552]
+    return packet + [5244] + packet
+
+
+def gree_bytes(power, mode, temp, fan, swing=False, turbo=False):
+    """Build 8-byte Gree AC state (YAW1F default model)."""
+    if mode not in GREE_MODE_MAP:
+        raise ValueError(f"gree-ac mode must be one of: {' '.join(GREE_MODE_MAP)}")
+    if fan not in GREE_FAN_MAP:
+        raise ValueError(f"gree-ac fan must be one of: {' '.join(GREE_FAN_MAP)}")
+    if not 16 <= temp <= 30:
+        raise ValueError("gree-ac temperature must be 16..30")
+    b = [0] * 8
+    b[0] = (
+        (GREE_MODE_MAP[mode] & 0x07)
+        | ((1 if power else 0) << 3)
+        | ((GREE_FAN_MAP[fan] & 0x03) << 4)
+        | ((1 if swing else 0) << 6)
+    )
+    b[1] = (temp - 16) & 0x0F
+    b[2] = ((1 if turbo else 0) << 4) | (1 << 5)
+    b[3] = 0x50
+    b[4] = 0x01 if swing else 0x00
+    b[5] = 0x20
+    b[6] = 0x00
+    csum = (10 + sum(b[i] & 0x0F for i in range(4)) + sum((b[i] >> 4) & 0x0F for i in range(4, 7))) & 0x0F
+    b[7] = csum << 4
+    return b
+
+
+def gree_encode(state):
+    """Encode 8-byte Gree AC frame: block 1 + 3-bit 0b010 footer + 19980 us gap + block 2."""
+    b1 = bits(state[:4], mark=620, one_space=1600, zero_space=540)
+    footer_bits = [620, 540, 620, 1600, 620, 540]  # 0b010
+    b2 = bits(state[4:8], mark=620, one_space=1600, zero_space=540)
+    return [9000, 4500, *b1, *footer_bits, 620, 19980, *b2, 620]
+
+
+def number(text):
+    value = int(text, 0)
+    if not 0 <= value <= 0xFF:
+        raise ValueError(f"{text} is not a byte")
+    return value
+
+
+def _check_limits(pulses):
+    if not pulses or len(pulses) % 2 != 1:
+        raise ValueError("frame must contain an odd non-empty count of durations")
+    if len(pulses) > MAX_PULSES:
+        raise ValueError(f"frame exceeds driver limit of {MAX_PULSES} pulses")
+    if sum(pulses) > MAX_TOTAL_US:
+        raise ValueError(f"frame exceeds driver limit of {MAX_TOTAL_US} us")
+    return pulses
+
+
+def frame(args, toggle=0):
+    if not args:
+        raise ValueError("missing command")
+    kind, rest = args[0], args[1:]
+    if kind in BUTTONS:
+        if len(rest) != 1 or rest[0] not in BUTTONS[kind]:
+            raise ValueError(f"{kind} buttons: {' '.join(BUTTONS[kind])}")
+        protocol, address = ADDRESS[kind]
+        code = BUTTONS[kind][rest[0]]
+        if protocol == "nec":
+            return _check_limits(nec(address, code))
+        if protocol == "necext":
+            return _check_limits(necext(address[0], address[1], code))
+        if protocol == "samsung":
+            return _check_limits(samsung(address, code))
+        if protocol == "sony":
+            return _check_limits(sony(address, code))
+        if protocol == "rc5":
+            return _check_limits(rc5(address, code, toggle=toggle))
+        if protocol == "panasonic":
+            return _check_limits(panasonic(address[0], address[1], code))
+    if kind == "nec" and len(rest) == 2:
+        return _check_limits(nec(number(rest[0]), number(rest[1])))
+    if kind == "necext" and len(rest) == 3:
+        return _check_limits(necext(number(rest[0]), number(rest[1]), number(rest[2])))
+    if kind == "samsung" and len(rest) == 2:
+        return _check_limits(samsung(number(rest[0]), number(rest[1])))
+    if kind == "sony" and len(rest) == 2:
+        return _check_limits(sony(number(rest[0]), number(rest[1])))
+    if kind == "rc5" and len(rest) in (2, 3):
+        tog = int(rest[2], 0) if len(rest) == 3 else toggle
+        return _check_limits(rc5(number(rest[0]), number(rest[1]), toggle=tog))
+    if kind == "panasonic" and len(rest) == 3:
+        return _check_limits(panasonic(number(rest[0]), number(rest[1]), number(rest[2])))
+    if kind == "coolix-ac" and rest:
+        action = rest[0]
+        if action in COOLIX_FIXED and len(rest) == 1:
+            return _check_limits(coolix_encode(COOLIX_FIXED[action]))
+        if action in ("on", "set") and len(rest) == 4:
+            return _check_limits(coolix_encode(coolix_word(rest[1], int(rest[2], 0), rest[3])))
+        raise ValueError("usage: ir coolix-ac on MODE TEMP FAN | ir coolix-ac off|swing|turbo|led|sleep")
+    if kind == "gree-ac" and rest:
+        action = rest[0]
+        if action == "off":
+            if len(rest) == 1:
+                return _check_limits(gree_encode(gree_bytes(False, "cool", 24, "auto")))
+            if len(rest) == 4:
+                return _check_limits(gree_encode(gree_bytes(False, rest[1], int(rest[2], 0), rest[3])))
+        if action in ("on", "set") and len(rest) >= 4:
+            flags = set(rest[4:])
+            unknown = flags - {"swing", "turbo"}
+            if not unknown:
+                return _check_limits(gree_encode(
+                    gree_bytes(True, rest[1], int(rest[2], 0), rest[3],
+                               swing="swing" in flags, turbo="turbo" in flags)
+                ))
+        raise ValueError("usage: ir gree-ac on MODE TEMP FAN [swing] [turbo] | ir gree-ac off [MODE TEMP FAN]")
+    if kind == "raw" and rest and len(rest) % 2 == 1:
+        pulses = [int(value) for value in rest]
+        if all(0 < value < 100000 for value in pulses):
+            return _check_limits(pulses)
+    raise ValueError(
+        "usage: ir BUTTONSET BUTTON | ir nec|samsung|sony ADDR CMD | "
+        "ir necext LO HI CMD | ir rc5 ADDR CMD [0|1] | ir panasonic DEV SUB CMD | "
+        "ir coolix-ac ... | ir gree-ac ... | ir raw MARK SPACE ... MARK"
+    )
+
+
+def default_carrier(kind):
+    if kind in ADDRESS:
+        proto = ADDRESS[kind][0]
+        return CARRIER_BY_PROTOCOL.get(proto, 38000)
+    return CARRIER_BY_PROTOCOL.get(kind, 38000)
+
+
+def send(pulses, carrier, repeat):
+    fd = os.open(DEVICE, os.O_WRONLY | os.O_CLOEXEC)
+    try:
+        fcntl.ioctl(fd, SET_SEND_DUTY_CYCLE, struct.pack("I", 33))
+        fcntl.ioctl(fd, SET_SEND_CARRIER, struct.pack("I", carrier))
+        data = array.array("I", pulses).tobytes()
+        for index in range(repeat):
+            if index:
+                time.sleep(GAP_S)
+            os.write(fd, data)
+    finally:
+        os.close(fd)
+
+
+def main(argv):
+    if argv[:1] in (["--list"], ["-l"]):
+        for name, buttons in BUTTONS.items():
+            print(f"{name}: {' '.join(buttons)}")
+        print(f"coolix-ac: on <{'|'.join(COOLIX_MODES)}> <17..30> <{'|'.join(COOLIX_FAN_MAP)}> | {' '.join(COOLIX_FIXED)}")
+        print(f"gree-ac: on <{'|'.join(GREE_MODE_MAP)}> <16..30> <{'|'.join(GREE_FAN_MAP)}> [swing] [turbo] | off")
+        return 0
+    repeat, repeat_explicit, carrier, toggle = 1, False, None, 0
+    while argv[:1] in (["--repeat"], ["--carrier"], ["--toggle"]) and len(argv) > 1:
+        try:
+            opt_val = int(argv[1], 0)
+        except ValueError:
+            print(f"ir: invalid integer for {argv[0]}: {argv[1]}", file=sys.stderr)
+            return 2
+        if argv[0] == "--repeat":
+            repeat = max(1, min(20, opt_val))
+            repeat_explicit = True
+        elif argv[0] == "--carrier":
+            carrier = max(30000, min(60000, opt_val))
+        else:
+            if opt_val not in (0, 1):
+                print("ir: --toggle must be 0 or 1", file=sys.stderr)
+                return 2
+            toggle = opt_val
+        argv = argv[2:]
+    if not argv or argv[0] in ("-h", "--help"):
+        print(__doc__.strip())
+        return 0 if argv else 2
+    if carrier is None:
+        carrier = default_carrier(argv[0])
+    is_sony = argv[0] == "sony" or (argv[0] in ADDRESS and ADDRESS[argv[0]][0] == "sony")
+    if is_sony and not repeat_explicit:
+        repeat = 3  # Sony TVs expect 3 SIRC repetitions
+    try:
+        pulses = frame(argv, toggle=toggle)
+    except ValueError as error:
+        print(f"ir: {error}", file=sys.stderr)
+        return 2
+    try:
+        send(pulses, carrier, repeat)
+    except OSError as error:
+        print(f"ir: {DEVICE}: {error.strerror}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

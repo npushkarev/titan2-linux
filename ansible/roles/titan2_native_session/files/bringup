@@ -1,0 +1,194 @@
+#!/bin/bash
+# Bring up what the running native kernel does not start by itself: CPU cores, the side key,
+# the keyboard and the screen. It runs once per boot. A step that fails is reported and the
+# rest continue, so SSH stays useful for looking into it.
+set -u
+modules=/var/lib/titan2-native-dev/$(uname -r)/work
+clock=/var/lib/titan2-native/clock
+status=0
+pending=/var/lib/titan2-native/bringup-pending
+keyboard_reset_at=0
+
+load() {
+	local name=$1
+	shift
+	[ -e "/sys/module/${name//-/_}" ] && return 0
+	if ! insmod "$modules/$name/$name.ko" "$@"; then
+		echo "could not load $name" >&2
+		status=1
+		return 1
+	fi
+}
+
+# Bind one I2C controller to the multi-bus module and print its adapter name.
+bind_i2c() {
+	local device=/sys/bus/platform/devices/$1
+	if [ ! -e "$device/driver" ]; then
+		echo titan2-i2c-dev > "$device/driver_override"
+		echo "$1" > /sys/bus/platform/drivers/titan2-i2c-dev/bind || status=1
+	fi
+	for _ in 1 2 3 4 5 6 7 8 9 10; do
+		[ -e "$(echo "$device"/i2c-*)" ] && break
+		sleep 0.2
+	done
+	basename "$(echo "$device"/i2c-*)"
+}
+
+# Centiseconds since boot: the wall clock can jump while this runs.
+uptime_cs() {
+	local up
+	read -r up _ < /proc/uptime
+	echo "${up/./}"
+}
+
+# Runs an interrupt's handler on one fast core: they all start on CPU0, an A55 about five times slower.
+# A line that cannot move keeps working where it is. The modem's and the sound's lines are not moved.
+steer_irq() {
+	local cpu=$1 pattern=$2 line
+	for line in $(awk -v pattern="$pattern" '$NF ~ pattern { sub(":", "", $1); print $1 }' /proc/interrupts); do
+		echo "$cpu" 2>/dev/null > "/proc/irq/$line/smp_affinity_list" || echo "IRQ $line stays where it is." >&2
+	done
+}
+
+# There is no working RTC yet. Start from the last saved time, not from the build date.
+if [ -s "$clock" ] && [ "$(cat "$clock")" -gt "$(date +%s)" ]; then
+	date -s "@$(cat "$clock")" >/dev/null
+fi
+
+# The kernel's panic timeout is 0, which would hang forever.
+echo 5 > /proc/sys/kernel/panic
+
+# A module that hangs or panics the phone must not do so on every later boot. When the last
+# bringup did not finish and settle, skip it once, so SSH stays reachable for a look.
+if [ -e "$pending" ]; then
+	rm -f "$pending"
+	sync
+	echo "The last bringup did not finish, so the modules are skipped on this boot." >&2
+	exit 1
+fi
+: > "$pending"
+sync
+
+for cpu in "$@"; do
+	[ "$(cat "/sys/devices/system/cpu/cpu$cpu/online")" = 1 ] ||
+		echo 1 > "/sys/devices/system/cpu/cpu$cpu/online" || status=1
+done
+
+load titan2-side-key-driver
+
+# The I2C6 controller waits for its clock bank, which the bootloader left running and which has
+# no driver in this kernel. The stub makes the driver core consider that bank ready.
+load titan2-supplier-stub
+[ -e /sys/bus/platform/devices/11e01000.i2c/driver ] ||
+	echo titan2-i2c6-dev > /sys/bus/platform/devices/11e01000.i2c/driver_override
+load titan2-i2c6-dev
+if [ ! -e /sys/bus/platform/devices/11e04000.syscon/driver ]; then
+	echo titan2-supplier-stub > /sys/bus/platform/devices/11e04000.syscon/driver_override
+	echo 11e04000.syscon > /sys/bus/platform/drivers/titan2-supplier-stub/bind
+fi
+
+adapter=
+for _ in 1 2 3 4 5 6 7 8 9 10; do
+	adapter=$(basename /sys/bus/platform/devices/11e01000.i2c/i2c-* 2>/dev/null)
+	[ -e "/sys/bus/i2c/devices/$adapter" ] && break
+	sleep 0.2
+done
+if [ -e "/sys/bus/i2c/devices/$adapter" ]; then
+	load titan2-keyboard-dev
+	number=${adapter#i2c-}
+	if [ ! -e "/sys/bus/i2c/devices/$number-0058" ]; then
+		echo titan2-aw9523 0x58 > "/sys/bus/i2c/devices/$adapter/new_device" || status=1
+		keyboard_reset_at=$(uptime_cs)
+	fi
+else
+	echo "I2C6 adapter did not appear" >&2
+	status=1
+fi
+
+# The front touch and the battery gauge share the multi-bus I2C module.
+load titan2-i2c-dev
+adapter=$(bind_i2c 11d71000.i2c)
+load titan2-gauge-dev
+if [ -e "/sys/bus/i2c/devices/$adapter" ]; then
+	number=${adapter#i2c-}
+	if [ ! -e "/sys/bus/i2c/devices/$number-0055" ]; then
+		echo titan2-sh366100 0x55 > "/sys/bus/i2c/devices/$adapter/new_device" || status=1
+	fi
+else
+	echo "I2C11 adapter did not appear" >&2
+	status=1
+fi
+adapter=$(bind_i2c 11c20000.i2c)
+
+# The charger's bus. titan2-chargerd talks to the MT6375 through it; a failure here must not
+# fail the bringup of the screen and the keys.
+saved_status=$status
+bind_i2c 11280000.i2c > /dev/null
+status=$saved_status
+
+# The bootloader leaves the touch rail off and Android's touch driver turns it on. Without it the
+# chip answers on I2C but sees no fingers. The module does its work while loading and holds nothing.
+if insmod "$modules/titan2-touch-rail/titan2-touch-rail.ko" enable=1; then
+	rmmod titan2_touch_rail
+	sleep 0.2
+else
+	echo "could not turn on the touch rail" >&2
+	status=1
+fi
+load rmi_core
+# boot_a initramfs may have preloaded an older titan2-rmi-i2c without sysfs sleep;
+# replace it cleanly before Lomiri starts so front touch sleeps on display-off.
+if [ -e /sys/module/titan2_rmi_i2c ] && ! ls /sys/bus/i2c/drivers/titan2-touch/*/sleep >/dev/null 2>&1; then
+	if [ -e "/sys/bus/i2c/devices/$adapter" ]; then
+		number=${adapter#i2c-}
+		if [ -e "/sys/bus/i2c/devices/$number-0067" ]; then
+			echo 0x67 > "/sys/bus/i2c/devices/$adapter/delete_device" || true
+		fi
+	fi
+	rmmod titan2_rmi_i2c || true
+fi
+load titan2-rmi-i2c soft_reset=1
+if [ -e "/sys/bus/i2c/devices/$adapter" ]; then
+	number=${adapter#i2c-}
+	if [ ! -e "/sys/bus/i2c/devices/$number-0067" ]; then
+		echo titan2-touch 0x67 > "/sys/bus/i2c/devices/$adapter/new_device" || status=1
+	fi
+else
+	echo "I2C0 adapter did not appear" >&2
+	status=1
+fi
+
+# The keyboard's touch surface sends arrow keys. It needs the touch rail on and TitanKey present.
+adapter=$(bind_i2c 11c22000.i2c)
+load titan2-trackpad-dev
+if [ -e "/sys/bus/i2c/devices/$adapter" ]; then
+	number=${adapter#i2c-}
+	if [ ! -e "/sys/bus/i2c/devices/$number-0020" ]; then
+		echo titan2-trackpad 0x20 > "/sys/bus/i2c/devices/$adapter/new_device" || status=1
+	fi
+else
+	echo "I2C2 adapter did not appear" >&2
+	status=1
+fi
+
+load titan2-lk-kms
+# The bootloader leaves the backlight at full power, above the 90% stock allows.
+echo 230 > /sys/class/backlight/titan2-front/brightness || status=1
+# Lomiri starts without these keys, so they cannot fail the bringup. The power key polls the PMIC on
+# the channel the touch rail module used, so it comes after that one has gone. The volume keys use the
+# kernel's own driver on the existing gpio-keys device.
+for key in titan2-power-key gpio_keys; do
+	[ -e "/sys/module/${key//-/_}" ] || insmod "$modules/$key/$key.ko" || echo "No $key." >&2
+done
+# Lomiri draws with the CPU without the GPU, so this cannot fail the bringup.
+/usr/local/libexec/titan2-native/gpu-up || echo "The GPU did not come up." >&2
+steer_irq 5 '^titan2_panthor'
+steer_irq 6 '^ufshcd$'
+steer_irq 7 '^(11e01000\.i2c|11c20000\.i2c|11c22000\.i2c)$'
+# The keyboard's first scans report a phantom row for about two seconds after its reset.
+left=$((keyboard_reset_at + 220 - $(uptime_cs)))
+[ "$left" -le 0 ] || sleep "$((left / 100)).$(printf '%02d' "$((left % 100))")"
+# The marker goes away once the modules have stayed up for a while.
+systemd-run --quiet --on-active=90 --unit=titan2-native-bringup-settled \
+	-p DefaultDependencies=no --timer-property=DefaultDependencies=no /usr/bin/rm -f "$pending"
+exit "$status"

@@ -1,0 +1,381 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""Mobile data: asks the modem for a data call through its MIPC control port and sets up the interface it
+names, with a default route and DNS. It lasts as long as this process runs, and the call goes down with it.
+
+    titan2-modem-data [APN] [--no-default] [--once-seconds N]
+
+Without an APN it uses /etc/titan2-modem/apn, then the first one in the modem's own table, then "internet".
+The address, gateway and DNS the network hands out go to the interface only: the output shows the interface,
+prefix length and MTU."""
+import fcntl
+import os
+import re
+import select
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import threading
+import time
+
+PORT = '/dev/ttyCMIPC1'
+AT_PORT = '/dev/ttyC0'
+APN_FILE = '/etc/titan2-modem/apn'
+DEFAULT_APN = 'internet'
+FALLBACK_MTU = 1400
+CHECK_SECONDS = 20
+READY_STATE = '/sys/kernel/ccci/boot'
+RADIO_DONE = '/run/titan2-modem/radio-done'
+AT_LOCK = '/run/titan2-modem/at.lock'
+MAGIC = 0x24541984
+HEADER = 16
+TEST_REQ, TEST_CNF = 0x0305, 0x0306
+OPEN_REQ, OPEN_CNF = 0x0301, 0x0302
+DATA_ACT_REQ, DATA_ACT_CNF = 0x0201, 0x0202
+DATA_ALLOW_REQ, DATA_ALLOW_CNF = 0x020d, 0x020e
+APN_ADD_REQ, APN_ADD_CNF = 0x0113, 0x0114
+DATA_DEACT_REQ, DATA_DEACT_CNF = 0x0203, 0x0204
+CALL_LIST_REQ, CALL_LIST_CNF = 0x020f, 0x0210
+PROFILE_SIZE = 284
+ALL_STACKS = 0xff
+TLV_RESULT = 0x0000
+ACT_APN, ACT_APN_TYPE, ACT_PDP_TYPE, ACT_ROAMING, ACT_AUTH = 0x0101, 0x0102, 0x0103, 0x0104, 0x0105
+ACT_USER, ACT_PASSWORD, ACT_FALLBACK, ACT_BEARER, ACT_REUSE = 0x8106, 0x8107, 0x0108, 0x0109, 0x010a
+ACT_APN_INDEX, ACT_URSP, ACT_URSP_EVAL = 0x010c, 0x010d, 0x010f
+CNF_CALL_ID, CNF_MTU, CNF_INTERFACE, CNF_PREFIX = 0x0100, 0x0123, 0x0125, 0x0128
+CNF_ADDRESS, CNF_GATEWAY, CNF_DNS1, CNF_DNS2 = 0x8104, 0x8121, 0x810e, 0x810f
+URSP_SIZE = 672
+PDP_IPV4 = 1
+
+
+def tlv(kind, value):
+    block = struct.pack('<HH', kind, len(value)) + value
+    return block + bytes(-len(block) & 7)
+
+
+def frame(message, stack, transaction, payload=b''):
+    return struct.pack('<IIBBHHH', MAGIC, 0, stack, 0, message, transaction, len(payload)) + payload
+
+
+def parse_tlvs(payload):
+    found = {}
+    offset = 0
+    while offset + 4 <= len(payload):
+        kind, length = struct.unpack_from('<HH', payload, offset)
+        if offset + 4 + length > len(payload):
+            break
+        found.setdefault(kind, payload[offset + 4:offset + 4 + length])
+        offset += (4 + length + 7) & ~7
+    return found
+
+
+def pop_frame(buffer):
+    """The next whole frame in the stream and what is left after it, or None and the stream so far."""
+    while True:
+        start = buffer.find(struct.pack('<I', MAGIC))
+        if start < 0:
+            return None, buffer[-3:]
+        buffer = buffer[start:]
+        if len(buffer) < HEADER:
+            return None, buffer
+        length = struct.unpack_from('<H', buffer, 14)[0]
+        if len(buffer) < HEADER + length:
+            return None, buffer
+        message, transaction = struct.unpack_from('<HH', buffer, 10)
+        return (message, transaction, buffer[HEADER:HEADER + length]), buffer[HEADER + length:]
+
+
+def data_call_request(apn, stack, transaction, pdp=PDP_IPV4):
+    name = apn.encode() + b'\0'
+    ursp = bytearray(URSP_SIZE)
+    ursp[1] = len(apn)
+    ursp[4:4 + len(apn)] = apn.encode()
+    ursp[414] = 0xff
+    payload = b''.join((
+        tlv(ACT_USER, b'\0'),
+        tlv(ACT_URSP_EVAL, struct.pack('<I', 0)),
+        tlv(ACT_PASSWORD, b'\0'),
+        tlv(ACT_FALLBACK, bytes([127])),
+        tlv(ACT_APN, name),
+        tlv(ACT_BEARER, struct.pack('<I', 0x7ffdffff)),
+        tlv(ACT_APN_TYPE, struct.pack('<I', 1)),
+        tlv(ACT_REUSE, bytes([0])),
+        tlv(ACT_PDP_TYPE, bytes([pdp])),
+        tlv(ACT_APN_INDEX, struct.pack('<I', 0)),
+        tlv(ACT_ROAMING, bytes([pdp])),
+        tlv(ACT_URSP, bytes(ursp)),
+        tlv(ACT_AUTH, bytes([0])),
+    ))
+    return frame(DATA_ACT_REQ, stack, transaction, payload)
+
+
+def apn_profile(apn, pdp):
+    """One entry of the modem's APN table, as stock's fillMipcApnItem lays it out."""
+    entry = bytearray(PROFILE_SIZE)
+    struct.pack_into('<I', entry, 0, 0)               # profile id
+    name = apn.encode()
+    entry[12:12 + len(name)] = name
+    struct.pack_into('<I', entry, 112, 0)             # index in the table
+    struct.pack_into('<I', entry, 244, 0x7ffdffff)    # any bearer
+    struct.pack_into('<I', entry, 248, 1)             # default type
+    entry[252] = pdp
+    entry[253] = pdp
+    entry[254] = 0                                    # no authentication
+    entry[256] = 1                                    # enabled
+    return bytes(entry)
+
+
+def apn_table_request(apn, pdp, stack, transaction):
+    return frame(APN_ADD_REQ, stack, transaction, tlv(0x0100, bytes([1])) + tlv(0x8101, apn_profile(apn, pdp)))
+
+
+def describe(tlvs):
+    return ' '.join('%#x:%d' % (kind, len(value)) for kind, value in sorted(tlvs.items()))
+
+
+class Port:
+    def __init__(self, path):
+        self.fd = os.open(path, os.O_RDWR | os.O_NONBLOCK | os.O_CLOEXEC)
+        self.buffer = b''
+
+    def close(self):
+        if self.fd >= 0:
+            os.close(self.fd)
+            self.fd = -1
+
+    def exchange(self, request, wanted, transaction, seconds):
+        os.write(self.fd, request)
+        end = time.monotonic() + seconds
+        while time.monotonic() < end:
+            item, self.buffer = pop_frame(self.buffer)
+            if item is None:
+                ready, _, _ = select.select([self.fd], [], [], 0.2)
+                if ready:
+                    self.buffer += os.read(self.fd, 65536)
+                continue
+            if item[0] == wanted and item[1] == transaction:
+                return parse_tlvs(item[2])
+        raise TimeoutError('no answer to message %#x' % wanted)
+
+
+def result_of(tlvs):
+    value = tlvs.get(TLV_RESULT, b'')
+    return struct.unpack('<I', value[:4])[0] if len(value) >= 4 else None
+
+
+def at_lines(fd, command, wait=8):
+    os.write(fd, command.encode() + b'\r')
+    end = time.monotonic() + wait
+    buf, lines = b'', []
+    while time.monotonic() < end:
+        ready, _, _ = select.select([fd], [], [], 0.2)
+        if not ready:
+            continue
+        buf += os.read(fd, 4096)
+        while b'\r' in buf or b'\n' in buf:
+            line, buf = buf.replace(b'\n', b'\r').split(b'\r', 1)
+            line = line.strip()
+            if line:
+                lines.append(line)
+            if line == b'OK' or line == b'ERROR' or line.startswith(b'+CME ERROR'):
+                return lines
+    return lines
+
+
+def wait_for_modem(stopping):
+    """Opening the AT port before READY would hold back the modem's start, and the owner uses that port until
+    it has turned the radio on. Both of these go away by themselves, so this only waits."""
+    while not stopping:
+        with open(READY_STATE) as f:
+            ready = f.read().split()[0] == 'md1:4'
+        if ready and os.path.exists(RADIO_DONE):
+            return
+        time.sleep(1)
+
+
+def modem_settings(apn, stopping):
+    """Waits for the network, and reads which stack the primary SIM is on and the APN in the modem's table.
+    The stack number of a data call is the same mask AT+ESIMMAP reports."""
+    wait_for_modem(stopping)
+    while not stopping:
+        lock = os.open(AT_LOCK, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            fd = os.open(AT_PORT, os.O_RDWR | os.O_NONBLOCK | os.O_CLOEXEC)
+            try:
+                at_lines(fd, 'ATE0')
+                if b'+CGATT: 1' in at_lines(fd, 'AT+CGATT?'):
+                    stack = 1
+                    for line in at_lines(fd, 'AT+ESIMMAP?'):
+                        found = re.fullmatch(rb'\+ESIMMAP: (\d+)', line)
+                        if found:
+                            stack = int(found.group(1))
+                    if not apn:
+                        for line in at_lines(fd, 'AT+CGDCONT?'):
+                            found = re.match(rb'\+CGDCONT: 1,"[^"]*","([^"]+)"', line)
+                            if found:
+                                apn = found.group(1).decode('ascii', 'replace')
+                    return stack, apn or DEFAULT_APN
+            finally:
+                os.close(fd)
+        finally:
+            os.close(lock)
+        time.sleep(3)
+    return 0, ''
+
+
+def configured_apn(args):
+    for arg in args:
+        if not arg.startswith('-') and not arg.isdigit():
+            return arg
+    try:
+        with open(APN_FILE) as f:
+            return f.read().strip()
+    except OSError:
+        return ''
+
+
+def run_quietly(argv, what):
+    """A failed command must not put its arguments, which hold addresses, into a traceback or the journal."""
+    try:
+        done = subprocess.run(argv, check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except OSError as e:
+        raise SystemExit('%s failed: %s' % (what, e.strerror))
+    if done.returncode:
+        raise SystemExit('%s failed' % what)
+
+
+def interface_of(answer):
+    return 'ccmni%d' % struct.unpack('<I', answer[CNF_INTERFACE][:4])[0]
+
+
+def set_up_interface(answer, use_default):
+    interface = interface_of(answer)
+    address = socket.inet_ntoa(answer[CNF_ADDRESS][:4])
+    prefix = struct.unpack('<I', answer[CNF_PREFIX][:4])[0] if CNF_PREFIX in answer else 32
+    mtu = struct.unpack('<I', answer[CNF_MTU][:4])[0] if CNF_MTU in answer else 0
+    if not 1 <= prefix <= 32:
+        prefix = 32
+    if not 576 <= mtu <= 1500:
+        mtu = FALLBACK_MTU
+    servers = []
+    run_quietly(['ip', 'addr', 'flush', 'dev', interface], 'clearing %s' % interface)
+    run_quietly(['ip', 'addr', 'add', '%s/%d' % (address, prefix), 'dev', interface], 'an address on %s' % interface)
+    run_quietly(['ip', 'link', 'set', interface, 'up', 'mtu', str(mtu)], 'bringing up %s' % interface)
+    if use_default:
+        run_quietly(['ip', 'route', 'replace', 'default', 'dev', interface, 'metric', '700'], 'the default route')
+        servers = [socket.inet_ntoa(answer[k][:4]) for k in (CNF_DNS1, CNF_DNS2) if k in answer and any(answer[k][:4])]
+        if servers:
+            run_quietly(['resolvectl', 'dns', interface] + servers, 'the DNS servers')
+            run_quietly(['resolvectl', 'domain', interface, '~.'], 'the DNS domain')
+    print('up on %s, prefix %d, mtu %d, dns servers %d' % (interface, prefix, mtu, len(servers)), flush=True)
+    return interface
+
+
+def tear_down(interface):
+    """Best effort, and safe to repeat: this runs on the way out whatever else went wrong."""
+    for argv in (['resolvectl', 'revert', interface], ['ip', 'addr', 'flush', 'dev', interface],
+                 ['ip', 'link', 'set', interface, 'down']):
+        try:
+            subprocess.run(argv, check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except OSError:
+            pass
+
+
+def clean_all(net='/sys/class/net'):
+    """For the unit's stop step, when the program itself could not clean up."""
+    for name in sorted(os.listdir(net)):
+        if name.startswith('ccmni'):
+            tear_down(name)
+
+
+def call_is_up(port, stack, call_id, transaction):
+    answer = port.exchange(frame(CALL_LIST_REQ, stack, transaction), CALL_LIST_CNF, transaction, 10)
+    states = answer.get(0x0100, b'')
+    return call_id < len(states) and states[call_id] != 0
+
+
+def next_sleep_seconds(now, last_check, started, limit_seconds, check_seconds=CHECK_SECONDS):
+    """Sleep directly to the next check or session deadline instead of polling every second."""
+    wait = max(0.0, (last_check + check_seconds) - now)
+    if limit_seconds:
+        wait = min(wait, max(0.0, (started + limit_seconds) - now))
+    return wait
+
+
+def run_call(args, stopping, stop_event=None):
+    use_default = '--no-default' not in args
+    seconds = int(args[args.index('--once-seconds') + 1]) if '--once-seconds' in args else 0
+    stack, apn = modem_settings(configured_apn([a for a in args if a != '--once-seconds']), stopping)
+    if stopping:
+        return
+    port = Port(PORT)
+    try:
+        port.exchange(frame(TEST_REQ, ALL_STACKS, 1), TEST_CNF, 1, 5)
+        name = PORT.encode() + b'\0'
+        opened = port.exchange(frame(OPEN_REQ, ALL_STACKS, 2, tlv(0x0100, struct.pack('<I', 2)) + tlv(0x0101, name) +
+                                     tlv(0x0102, bytes([1]))), OPEN_CNF, 2, 5)
+        if result_of(opened):
+            raise SystemExit('the control port refused this client: %#x' % result_of(opened))
+        port.exchange(frame(DATA_ALLOW_REQ, stack, 3), DATA_ALLOW_CNF, 3, 20)
+        port.exchange(apn_table_request(apn, PDP_IPV4, stack, 4), APN_ADD_CNF, 4, 20)
+        answer = port.exchange(data_call_request(apn, stack, 5), DATA_ACT_CNF, 5, 60)
+        if result_of(answer) or CNF_ADDRESS not in answer:
+            raise SystemExit('the network refused the data call: %#x' % (result_of(answer) or 0))
+        call_id = answer[CNF_CALL_ID][0]
+        interface = interface_of(answer)
+        try:
+            set_up_interface(answer, use_default)
+            started = last_check = time.monotonic()
+            transaction = 16
+            while not stopping and (not seconds or time.monotonic() - started < seconds):
+                delay = next_sleep_seconds(time.monotonic(), last_check, started, seconds, CHECK_SECONDS)
+                if delay > 0:
+                    if stop_event is not None:
+                        stop_event.wait(delay)
+                    else:
+                        time.sleep(delay)
+                if stopping or (seconds and time.monotonic() - started >= seconds):
+                    break
+                if time.monotonic() - last_check >= CHECK_SECONDS:
+                    last_check = time.monotonic()
+                    transaction = 16 + (transaction - 15) % 1000
+                    if not call_is_up(port, stack, call_id, transaction):
+                        raise SystemExit('the data call went down')
+            try:
+                port.exchange(frame(DATA_DEACT_REQ, stack, 6, tlv(0x0101, bytes([call_id])) + tlv(0x0102, bytes([1]))),
+                              DATA_DEACT_CNF, 6, 20)
+            except (OSError, TimeoutError) as e:
+                print('the data call was not ended cleanly: %s' % type(e).__name__, flush=True)
+        finally:
+            tear_down(interface)
+    finally:
+        if hasattr(port, 'close'):
+            port.close()
+    print('down', flush=True)
+
+
+def main():
+    args = sys.argv[1:]
+    if '--clean' in args:
+        clean_all()
+        return
+    stopping = []
+    stop_event = threading.Event()
+
+    def request_stop(*_):
+        stopping.append(1)
+        stop_event.set()
+
+    signal.signal(signal.SIGTERM, request_stop)
+    signal.signal(signal.SIGINT, request_stop)
+    try:
+        run_call(args, stopping, stop_event=stop_event)
+    except (OSError, TimeoutError) as e:
+        raise SystemExit('the modem stopped answering: %s' % type(e).__name__)
+
+
+if __name__ == '__main__':
+    main()

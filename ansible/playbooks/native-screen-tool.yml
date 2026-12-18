@@ -1,0 +1,249 @@
+---
+# Install the phone's part of ansible/bin/titan2-screen, which sees and touches the screen for debugging.
+- name: Install the screen tool on the native phone
+  hosts: native_ram
+  gather_facts: false
+  become: false
+  any_errors_fatal: true
+  vars:
+    ansible_ssh_retries: 0
+    ansible_ssh_use_tty: false
+    native_screen_debug_program: /usr/bin/lomiri-terminal-app
+    native_screen_debug_arguments: []
+    native_screen_debug_gdb: >-
+      {{ [
+        '/usr/bin/gdb',
+        '-batch',
+        '-ex',
+        'set pagination off',
+        '-ex',
+        'set debug-file-directory ' + (native_screen_debug_symbols | default('/var/tmp/titan2-gdb-debug')),
+        '-ex',
+        'source ' + (native_screen_debug_gdb_script | default('/dev/null')),
+        '-ex',
+        'run',
+        '-ex',
+        'thread apply all bt',
+        '--args'
+      ] }}
+    native_screen_debug_launcher: "{{ native_screen_debug_launcher_override | default(native_screen_debug_gdb) }}"
+    native_screen_debug_status: >-
+      {{ (native_screen_debug_user | default(true) | bool) | ternary(
+        ['runuser', '-u', 't2-lomiri', '--', 'env',
+         'DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/5010/bus',
+         'XDG_RUNTIME_DIR=/run/user/5010', 'systemctl', '--user'],
+        ['systemctl']) }}
+    native_screen_debug_manager: "{{ (native_screen_debug_user | default(true) | bool) | ternary('user', 'system') }}"
+    native_screen_debug_runner: >-
+      {{ (native_screen_debug_user | default(true) | bool) | ternary(
+        ['runuser', '-u', 't2-lomiri', '--', 'env',
+         'DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/5010/bus',
+         'XDG_RUNTIME_DIR=/run/user/5010', 'systemd-run', '--user'],
+        ['systemd-run', '--uid=t2-lomiri', '--gid=t2-lomiri', '-p', 'PAMName=login']) }}
+    native_screen_debug_systemd: >-
+      {{ native_screen_debug_runner + [
+        '--no-ask-password',
+        '--unit=' + (native_screen_debug_unit | default('titan2-terminal-acceptance')),
+        '--service-type=simple',
+        '-p', 'DefaultDependencies=no',
+        '-p', 'CPUAffinity=4-7',
+        '-p', 'WorkingDirectory=' + (native_screen_debug_home | default('/home/t2-lomiri')),
+        '-p', 'UMask=0077',
+        '-p', 'StandardOutput=journal',
+        '-p', 'StandardError=journal',
+        '-E', 'HOME=' + (native_screen_debug_home | default('/home/t2-lomiri')),
+        '-E', 'USER=t2-lomiri',
+        '-E', 'LOGNAME=t2-lomiri',
+        '-E', 'XDG_RUNTIME_DIR=/run/user/5010',
+        '-E', 'DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/5010/bus',
+        '-E', 'XDG_SESSION_TYPE=wayland',
+        '-E', 'XDG_SESSION_CLASS=user',
+        '-E', 'XDG_SESSION_DESKTOP=lomiri',
+        '-E', 'DESKTOP_SESSION=lomiri',
+        '-E', 'XDG_CURRENT_DESKTOP=Lomiri',
+        '-E', 'APP_ID=' + (native_screen_app_id | default('lomiri-terminal-app')),
+        '-E', 'WAYLAND_DISPLAY=' + (native_screen_wayland_display | default('wayland-0')),
+        '-E', 'QT_QPA_PLATFORM=wayland',
+        '-E', 'QT_IM_MODULE=' + (native_screen_debug_input_method | default('maliit')),
+        '-E', 'MIR_SERVER_KEYMAP=titan2',
+        '-E', 'GRID_UNIT_PX=24',
+        '-E', 'QT_WAYLAND_FORCE_DPI=288',
+        '-E', 'LANG=ru_RU.UTF-8',
+        '-E', 'DEVICEINFO_DEVICE_PATH=/run/user/5010/titan2-deviceinfo/devices',
+        '-E', 'DEVICEINFO_DEVICE_NAME=Titan_2',
+        '-E', 'LD_LIBRARY_PATH=/opt/mesa-26.3/lib',
+        '-E', 'GBM_BACKENDS_PATH=/opt/mesa-26.3/lib/gbm',
+        '-E', '__EGL_VENDOR_LIBRARY_FILENAMES=/opt/mesa-26.3/share/glvnd/egl_vendor.d/50_mesa.json',
+        '-E', 'QT_SELECT=qt5',
+        '-E', 'PATH=/usr/local/bin:/usr/bin:/bin'
+      ] }}
+  tasks:
+    - name: Refuse any other device
+      ansible.builtin.assert:
+        that:
+          - native_expected_serial is match('^TITAN2[0-9A-Za-z]+$')
+          - native_identity_command is string
+    - name: Check device identity
+      ansible.builtin.raw: "{{ native_identity_command }}"
+      register: native_screen_identity
+      changed_when: false
+      failed_when: >-
+        native_screen_identity.rc != 0 or
+        'NATIVE_RAM_SSH_IDENTITY_OK' not in native_screen_identity.stdout
+      no_log: true
+    - name: Install the program
+      ansible.builtin.copy:
+        src: "{{ playbook_dir }}/../../platform-driver/native-screen-tool/titan2-screen"
+        dest: /usr/local/libexec/titan2-native/titan2-screen
+        mode: '0700'
+    - name: Install the graphics measurement tools
+      ansible.builtin.copy:
+        src: "{{ playbook_dir }}/../../{{ item }}"
+        dest: "/usr/local/libexec/titan2-native/{{ item | basename }}"
+        mode: '0700'
+      loop:
+        - platform-driver/native-gpu/tools/flip-bench.py
+        - platform-driver/native-screen-power/test-module/phone-test.sh
+        - platform-driver/native-screen-tool/terminal-test.sh
+    - name: Create the protected diagnostic capture directory
+      ansible.builtin.file:
+        path: /var/tmp/titan2-graphics-debug
+        state: directory
+        owner: root
+        group: root
+        mode: '0700'
+    - name: Install the full diagnostic collector
+      ansible.builtin.copy:
+        src: "{{ playbook_dir }}/../../platform-driver/native-screen-tool/collect-debug.sh"
+        dest: /usr/local/libexec/titan2-native/collect-debug.sh
+        mode: '0700'
+    - name: Create the journal configuration directory
+      ansible.builtin.file:
+        path: /etc/systemd/journald.conf.d
+        state: directory
+        mode: '0755'
+    - name: Install the complete persistent journal
+      ansible.builtin.copy:
+        src: "{{ playbook_dir }}/../../platform-driver/native-screen-tool/full-logging.conf"
+        dest: /etc/systemd/journald.conf.d/titan2-full-logging.conf
+        mode: '0644'
+      register: native_screen_journal_config
+    - name: Apply the journal configuration
+      ansible.builtin.systemd_service:
+        name: systemd-journald.service
+        state: restarted
+      when: native_screen_journal_config.changed
+    - name: Move the current boot into the persistent journal
+      ansible.builtin.command:
+        argv: [journalctl, --flush]
+      changed_when: false
+    - name: Flush pending diagnostic records
+      ansible.builtin.command:
+        argv: [journalctl, --sync]
+      changed_when: false
+    - name: Close the active journal before verification
+      when: native_screen_journal_rotate | default(true) | bool
+      ansible.builtin.command:
+        argv: [journalctl, --rotate]
+      changed_when: true
+    - name: Verify the persistent journal
+      ansible.builtin.raw: test -d /var/log/journal && journalctl --verify
+      register: native_screen_journal_verify
+      changed_when: false
+      failed_when: >-
+        native_screen_journal_verify.rc != 0 and
+        not (native_screen_journal_quarantine | default(false) | bool)
+    - name: Identify archived corruption for an explicit recovery
+      when: (native_screen_journal_quarantine | default(false) | bool) and native_screen_journal_verify.rc != 0
+      ansible.builtin.set_fact:
+        native_screen_journal_corrupt: >-
+          {{ native_screen_journal_verify.stderr |
+             regex_findall('FAIL: (/var/log/journal/[0-9a-f]+/[^ ]+\.journal)', multiline=True) }}
+    - name: Refuse to quarantine an active or unknown journal
+      when: (native_screen_journal_quarantine | default(false) | bool) and native_screen_journal_verify.rc != 0
+      ansible.builtin.assert:
+        that:
+          - native_screen_journal_evidence is defined
+          - native_screen_journal_evidence is match('^/')
+          - native_screen_journal_corrupt | length > 0
+          - native_screen_journal_corrupt | select('search', '@') | list | length == native_screen_journal_corrupt | length
+    - name: Create the protected journal quarantine
+      when: (native_screen_journal_quarantine | default(false) | bool) and native_screen_journal_verify.rc != 0
+      ansible.builtin.file:
+        path: /var/tmp/titan2-graphics-debug/journal-corruption
+        state: directory
+        mode: '0700'
+    - name: Preserve the corrupted archives without deleting them
+      when: (native_screen_journal_quarantine | default(false) | bool) and native_screen_journal_verify.rc != 0
+      ansible.builtin.raw: >-
+        test -f {{ item | quote }} && test ! -L {{ item | quote }} &&
+        test ! -e /var/tmp/titan2-graphics-debug/journal-corruption/{{ item | basename | quote }} &&
+        mv -- {{ item | quote }} /var/tmp/titan2-graphics-debug/journal-corruption/{{ item | basename | quote }}
+      changed_when: true
+      loop: "{{ native_screen_journal_corrupt | default([]) }}"
+    - name: Create the private local journal evidence directory
+      when: (native_screen_journal_quarantine | default(false) | bool) and native_screen_journal_verify.rc != 0
+      delegate_to: localhost
+      ansible.builtin.file:
+        path: "{{ native_screen_journal_evidence }}"
+        state: directory
+        mode: '0700'
+    - name: Fetch the corrupted archives outside Git
+      when: (native_screen_journal_quarantine | default(false) | bool) and native_screen_journal_verify.rc != 0
+      ansible.builtin.fetch:
+        src: /var/tmp/titan2-graphics-debug/journal-corruption/{{ item | basename }}
+        dest: "{{ native_screen_journal_evidence }}/{{ item | basename }}"
+        flat: true
+        mode: '0600'
+      loop: "{{ native_screen_journal_corrupt | default([]) }}"
+    - name: Verify all remaining journals after recovery
+      when: (native_screen_journal_quarantine | default(false) | bool) and native_screen_journal_verify.rc != 0
+      ansible.builtin.raw: journalctl --verify
+      changed_when: false
+    - name: Collect the full diagnostic package on request
+      when: native_screen_debug_capture is defined
+      ansible.builtin.command:
+        argv: [/usr/local/libexec/titan2-native/collect-debug.sh, "{{ native_screen_debug_seconds | default(8) }}"]
+      register: native_screen_debug_archive
+    - name: Create the private local capture directory
+      when: native_screen_debug_capture is defined
+      delegate_to: localhost
+      ansible.builtin.file:
+        path: "{{ native_screen_debug_capture }}"
+        state: directory
+        mode: '0700'
+    - name: Fetch the diagnostic package outside Git with private permissions
+      when: native_screen_debug_capture is defined
+      ansible.builtin.fetch:
+        src: "{{ native_screen_debug_archive.stdout_lines[-1] }}"
+        dest: "{{ native_screen_debug_capture }}/{{ native_screen_debug_archive.stdout_lines[-1] | basename }}"
+        flat: true
+        mode: '0600'
+    - name: Refuse to replace a running terminal debugger
+      when: native_screen_terminal_debug | default(false) | bool
+      ansible.builtin.command:
+        argv: "{{ native_screen_debug_status + ['is-active', '--quiet', (native_screen_debug_unit | default('titan2-terminal-acceptance')) + '.service'] }}"
+      changed_when: false
+      failed_when: native_screen_terminal_active.rc == 0
+      register: native_screen_terminal_active
+    - name: Require a direct terminal when starting it and testing it together
+      when:
+        - native_screen_terminal_debug | default(false) | bool
+        - native_screen_terminal_test | default(false) | bool
+      ansible.builtin.assert:
+        that: native_screen_debug_launcher | length == 0
+        fail_msg: Set native_screen_debug_launcher_override=[] for the ordinary terminal acceptance test.
+    - name: Start a new diagnostic terminal on request
+      when: native_screen_terminal_debug | default(false) | bool
+      ansible.builtin.command:
+        argv: "{{ native_screen_debug_systemd + native_screen_debug_launcher + [native_screen_debug_program] + native_screen_debug_arguments }}"
+    - name: Run the terminal stress tests on the device
+      when: native_screen_terminal_test | default(false) | bool
+      ansible.builtin.command:
+        argv:
+          - /usr/local/libexec/titan2-native/terminal-test.sh
+          - "{{ native_screen_debug_unit | default('titan2-terminal-acceptance') }}"
+          - "{{ native_screen_terminal_test_results | default('/var/tmp/titan2-terminal-acceptance-results') }}"
+          - "{{ native_screen_debug_manager }}"
+      register: native_screen_terminal_test_result
+      changed_when: false

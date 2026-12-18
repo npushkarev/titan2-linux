@@ -1,0 +1,114 @@
+---
+- name: Install the QML terminal singleton lifetime fix
+  hosts: native_ram
+  gather_facts: false
+  become: false
+  any_errors_fatal: true
+  vars:
+    ansible_ssh_retries: 0
+    ansible_ssh_use_tty: false
+    native_terminal_source_version: 0.2+git20220109.6322802-3build2
+    native_terminal_package_version: "{{ native_terminal_source_version + '+titan2.1' }}"
+    native_terminal_packages: "{{ lookup('fileglob', (native_terminal_package_dir | default('')) + '/*.deb', wantlist=True) | default([], true) }}"
+  tasks:
+    - name: Refuse any other device
+      ansible.builtin.assert:
+        that:
+          - native_expected_serial is match('^TITAN2[0-9A-Za-z]+$')
+          - native_identity_command is string
+          - ansible_user == 'root'
+    - name: Check device identity
+      ansible.builtin.raw: "{{ native_identity_command }}"
+      register: native_terminal_identity
+      changed_when: false
+      failed_when: >-
+        native_terminal_identity.rc != 0 or
+        'NATIVE_RAM_SSH_IDENTITY_OK' not in native_terminal_identity.stdout
+      no_log: true
+    - name: Require the two packages built from the reviewed source
+      ansible.builtin.assert:
+        that:
+          - native_terminal_package_dir is defined
+          - native_terminal_packages | length == 2
+          - "'qmltermwidget-common_' + native_terminal_package_version + '_all.deb' in (native_terminal_packages | map('basename') | list)"
+          - "'qml-module-termwidget_' + native_terminal_package_version + '_arm64.deb' in (native_terminal_packages | map('basename') | list)"
+    - name: Check the installed package version
+      ansible.builtin.raw: >-
+        dpkg --compare-versions "$(dpkg-query -W -f='${Version}' qml-module-termwidget)" eq {{ native_terminal_source_version }} ||
+        dpkg --compare-versions "$(dpkg-query -W -f='${Version}' qml-module-termwidget)" eq {{ native_terminal_package_version }}
+      changed_when: false
+    - name: Create a new private update directory
+      ansible.builtin.tempfile:
+        state: directory
+        path: /var/tmp
+        prefix: titan2-terminal-update.
+      register: native_terminal_stage_directory
+    - name: Restrict the new private update directory
+      ansible.builtin.file:
+        path: "{{ native_terminal_stage_directory.path }}"
+        state: directory
+        mode: '0700'
+    - name: Pin the update paths to the new private directory
+      ansible.builtin.set_fact:
+        native_terminal_stage: "{{ native_terminal_stage_directory.path }}"
+    - name: Copy the reviewed local packages
+      ansible.builtin.copy:
+        src: "{{ item }}"
+        dest: "{{ native_terminal_stage }}/{{ item | basename }}"
+        mode: '0600'
+      loop: "{{ native_terminal_packages }}"
+      loop_control:
+        label: "{{ item | basename }}"
+    - name: Copy the lifecycle test
+      ansible.builtin.copy:
+        src: "{{ native_terminal_package_dir }}/titan2-terminal-singleton-test"
+        dest: "{{ native_terminal_stage }}/titan2-terminal-singleton-test"
+        mode: '0700'
+    - name: Read the copied package metadata
+      ansible.builtin.raw: >-
+        for package in {{ native_terminal_packages | map('basename') | map('quote') | join(' ') }}; do
+        dpkg-deb --showformat='${Package} ${Version} ${Architecture}\n' --show "{{ native_terminal_stage }}/$package"; done
+      register: native_terminal_metadata
+      changed_when: false
+    - name: Refuse unexpected packages
+      ansible.builtin.assert:
+        that:
+          - "'qml-module-termwidget ' + native_terminal_package_version + ' arm64' in native_terminal_metadata.stdout_lines"
+          - "'qmltermwidget-common ' + native_terminal_package_version + ' all' in native_terminal_metadata.stdout_lines"
+    - name: Install the local package update
+      ansible.builtin.raw: >-
+        LC_ALL=C DEBIAN_FRONTEND=noninteractive apt-get -y --no-install-recommends --reinstall install
+        {{ native_terminal_packages | map('basename') | map('regex_replace', '^', native_terminal_stage + '/') | map('quote') | join(' ') }}
+      changed_when: true
+    - name: Check both installed package versions
+      ansible.builtin.command:
+        argv: [dpkg-query, -W, qml-module-termwidget, qmltermwidget-common]
+      register: native_terminal_installed
+      changed_when: false
+      failed_when: native_terminal_installed.stdout.count(native_terminal_package_version) != 2
+    - name: Verify the installed library is the reviewed artifact
+      ansible.builtin.raw: >-
+        test "$(dpkg-deb --fsys-tarfile {{ native_terminal_stage }}/qml-module-termwidget_{{ native_terminal_package_version }}_arm64.deb |
+        tar -xOf - ./usr/lib/aarch64-linux-gnu/qt5/qml/QMLTermWidget/libqmltermwidget.so | sha256sum | cut -d' ' -f1)" =
+        "$(sha256sum /usr/lib/aarch64-linux-gnu/qt5/qml/QMLTermWidget/libqmltermwidget.so | cut -d' ' -f1)"
+      changed_when: false
+    - name: Run the lifecycle test against the installed library
+      ansible.builtin.raw: >-
+        env HOME={{ native_terminal_stage }} XDG_RUNTIME_DIR={{ native_terminal_stage }}
+        QT_QPA_PLATFORM=offscreen QT_QUICK_BACKEND=software
+        timeout 30 {{ native_terminal_stage }}/titan2-terminal-singleton-test
+      changed_when: false
+    - name: Check for unresolved library dependencies
+      ansible.builtin.raw: ldd /usr/lib/aarch64-linux-gnu/qt5/qml/QMLTermWidget/libqmltermwidget.so
+      register: native_terminal_libraries
+      changed_when: false
+      failed_when: native_terminal_libraries.rc != 0 or 'not found' in native_terminal_libraries.stdout
+    - name: Check the package database
+      ansible.builtin.raw: dpkg --audit
+      register: native_terminal_audit
+      changed_when: false
+      failed_when: native_terminal_audit.rc != 0 or (native_terminal_audit.stdout | trim | length) > 0
+    - name: Remove the temporary update files
+      ansible.builtin.file:
+        path: "{{ native_terminal_stage }}"
+        state: absent

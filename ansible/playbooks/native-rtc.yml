@@ -1,0 +1,11 @@
+---
+# Build, install, and verify the MT6685 hardware RTC (/dev/rtc0) on native Titan 2.
+- name: Install native MT6685 hardware RTC on Titan 2
+  hosts: native_ram
+  gather_facts: false
+  become: false
+  any_errors_fatal: true
+  vars:
+    native_repo_root: "{{ playbook_dir }}/../.."
+  roles:
+    - titan2_native_rtc

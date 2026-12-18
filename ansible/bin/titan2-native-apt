@@ -1,0 +1,59 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
+"""Run one playbook on the native phone with the temporary APT relay open.
+
+The phone has no network of its own yet. Its apt proxy points at a loopback port
+that exists only while an SSH connection from the Mac forwards it to relay.py,
+which accepts nothing but CONNECT ports.ubuntu.com:443. Every Ansible task opens
+its own SSH connection, and each one carries that forward.
+"""
+import argparse
+import importlib.util
+import json
+import os
+from pathlib import Path
+import shlex
+import shutil
+import subprocess
+import sys
+
+sys.dont_write_bytecode = True
+ROOT = Path(__file__).resolve().parents[2]
+# PATH first (Linux: ~/.local/bin); the pinned Homebrew keg is the macOS fallback.
+ANSIBLE = shutil.which('ansible-playbook') or '/opt/homebrew/Cellar/ansible/14.0.0/libexec/bin/ansible-playbook'
+
+
+def load_relay():
+    path = ROOT / 'platform-driver/native-console/relay.py'
+    spec = importlib.util.spec_from_file_location('_titan2_apt_relay', path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module.AptRelay
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--inventory', required=True, type=Path)
+    parser.add_argument('--remote-port', type=int, default=18082)
+    parser.add_argument('--ansible-playbook', default=ANSIBLE)
+    parser.add_argument('playbook', type=Path)
+    parser.add_argument('ansible_args', nargs=argparse.REMAINDER)
+    args = parser.parse_args()
+
+    inventory = json.loads(args.inventory.read_bytes())
+    host = inventory['all']['children']['native_ram']['hosts']['titan2_native_ram']
+    base = host['ansible_ssh_args']
+    with load_relay()(remote_port=args.remote_port) as relay:
+        forward = shlex.join(['-oClearAllForwardings=no', *relay.extra_ssh_args])
+        extra = {'ansible_ssh_args': base + ' ' + forward}
+        command = [args.ansible_playbook, '-i', str(args.inventory), str(args.playbook),
+                   '--forks=1', '-e', json.dumps(extra), *args.ansible_args]
+        env = dict(os.environ, ANSIBLE_CONFIG=str(ROOT / 'ansible/ansible.cfg'))
+        result = subprocess.run(command, env=env)
+    print('APT_RELAY_DIAGNOSTICS ' + json.dumps(relay.stats, sort_keys=True), file=sys.stderr)
+    return result.returncode
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

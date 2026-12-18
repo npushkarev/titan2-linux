@@ -1,0 +1,6 @@
+---
+native_repo_root: "{{ playbook_dir }}/../.."
+# Installed for root: the tool needs /dev/i2c-N of the front touch's bus and the GPIO chip. Run it with sudo.
+native_nfc_tool: /usr/local/sbin/titan2-nfc
+# 0: only start and stop the controller. 1-600: also poll that long for a tag and print its records' types and sizes.
+native_nfc_poll_seconds: 0

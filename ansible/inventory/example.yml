@@ -1,0 +1,17 @@
+all:
+  children:
+    titan2:
+      hosts:
+        titan2_usb:
+          ansible_host: 10.15.19.82
+          ansible_port: 8022
+          ansible_user: phablet
+          ansible_python_interpreter: /usr/bin/python3
+          # Cable link: ADB (loopback sshd from playbooks/adb-link.yml) or the
+          # USB network, whichever mode usb_moded selected; see docs/operations.md.
+          ansible_ssh_common_args: '-o ProxyCommand="{{ inventory_dir }}/../bin/titan2-adb-proxy"'
+          # Optional password transport. Values are read at runtime, never saved.
+          # Uncomment only when using the corresponding environment variable.
+          # SSH keys and --ask-pass/--ask-become-pass need no password variables.
+          # ansible_password: "{{ lookup('ansible.builtin.env', 'TITAN2_SSH_PASSWORD') }}"
+          # ansible_become_password: "{{ lookup('ansible.builtin.env', 'TITAN2_BECOME_PASSWORD') }}"

@@ -1,0 +1,25 @@
+[Unit]
+Description=Rescue menu on the USB serial console
+DefaultDependencies=no
+After=systemd-udevd.service
+Before=shutdown.target
+Conflicts=shutdown.target
+ConditionPathExists=/dev/ttyGS0
+StartLimitIntervalSec=0
+
+[Service]
+ExecStart=-/usr/sbin/agetty --skip-login --login-program /usr/local/libexec/titan2-native/usb-console --noissue --noclear --local-line --keep-baud 115200 - vt100
+Restart=always
+RestartSec=2
+StandardInput=tty
+StandardOutput=tty
+StandardError=journal
+TTYPath=/dev/ttyGS0
+TTYReset=yes
+TTYVHangup=yes
+TTYVTDisallocate=no
+UtmpIdentifier=GS0
+KillMode=control-group
+IgnoreSIGPIPE=no
+SendSIGHUP=yes
+TimeoutStopSec=5

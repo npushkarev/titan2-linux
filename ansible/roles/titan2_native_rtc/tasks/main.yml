@@ -1,0 +1,100 @@
+---
+# Build, install, start, and verify the MT6685 hardware RTC (/dev/rtc0) on Titan 2.
+- name: Refuse any other device
+  ansible.builtin.assert:
+    that:
+      - native_expected_serial is match('^TITAN2[0-9A-Za-z]+$')
+      - native_identity_command is string
+
+- name: Check device identity
+  ansible.builtin.raw: "{{ native_identity_command }}"
+  register: native_rtc_identity
+  changed_when: false
+  failed_when: >-
+    native_rtc_identity.rc != 0 or
+    'NATIVE_RAM_SSH_IDENTITY_OK' not in native_rtc_identity.stdout
+  no_log: true
+
+- name: Build MT6685 RTC module against running kernel SDK
+  delegate_to: localhost
+  ansible.builtin.command:
+    argv:
+      - "{{ native_repo_root }}/ansible/bin/titan2-native-build"
+      - "{{ native_expected_release }}"
+      - titan2-mt6685-rtc-dev
+      - "{{ lookup('env', 'HOME') }}/.cache/titan2-native/{{ native_expected_release }}/titan2-mt6685-rtc-dev"
+      - "{{ native_repo_root }}/platform-driver/native-rtc/Makefile"
+      - "{{ native_repo_root }}/platform-driver/native-rtc/titan2-mt6685-rtc.c"
+      - "{{ native_repo_root }}/platform-driver/native-rtc/titan2-rtc-core.c"
+      - "{{ native_repo_root }}/platform-driver/native-rtc/titan2-rtc-core.h"
+  changed_when: true
+
+- name: Create target directories
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    mode: '0755'
+  loop:
+    - /usr/local/libexec/titan2-native
+    - "/var/lib/titan2-native-dev/{{ native_expected_release }}/work/titan2-mt6685-rtc-dev"
+
+- name: Upload built MT6685 RTC kernel module
+  ansible.builtin.copy:
+    src: "{{ lookup('env', 'HOME') }}/.cache/titan2-native/{{ native_expected_release }}/titan2-mt6685-rtc-dev/titan2-mt6685-rtc-dev.ko"
+    dest: "/var/lib/titan2-native-dev/{{ native_expected_release }}/work/titan2-mt6685-rtc-dev/titan2-mt6685-rtc-dev.ko"
+    mode: '0644'
+  register: native_rtc_ko
+
+- name: Install RTC bringup helper and systemd unit
+  ansible.builtin.copy:
+    src: "{{ item.src }}"
+    dest: "{{ item.dest }}"
+    mode: "{{ item.mode }}"
+  loop:
+    - { src: titan2-rtc-bringup, dest: /usr/local/libexec/titan2-native/titan2-rtc-bringup, mode: '0755' }
+    - { src: titan2-rtc-bringup, dest: /usr/local/sbin/titan2-rtc, mode: '0755' }
+    - { src: titan2-native-rtc.service, dest: /etc/systemd/system/titan2-native-rtc.service, mode: '0644' }
+  loop_control:
+    label: "{{ item.dest }}"
+
+- name: Enable, start, and verify hardware /dev/rtc0 ticking and alarm
+  ansible.builtin.raw: |
+    set -eu
+    systemctl daemon-reload
+    systemctl enable titan2-native-rtc.service
+    if [ -d /sys/module/titan2_mt6685_rtc_dev ] && [ "{{ native_rtc_ko.changed | lower }}" = "true" ]; then
+      if [ "$(cat /sys/module/titan2_mt6685_rtc_dev/refcnt 2>/dev/null || echo 1)" = "0" ]; then
+        rmmod titan2_mt6685_rtc_dev
+      else
+        echo "RTC_RELOAD=deferred (module pinned by kernel alarmtimer; installed on disk for next boot)"
+      fi
+    fi
+    systemctl restart titan2-native-rtc.service
+    test -c /dev/rtc0
+    test -e /sys/class/rtc/rtc0/wakealarm
+    t1=$(cat /sys/class/rtc/rtc0/since_epoch)
+    sleep 2
+    t2=$(cat /sys/class/rtc/rtc0/since_epoch)
+    # Smoke-test a real +3 s hardware RTC alarm and confirm it fires cleanly.
+    before_fired=$(cat /sys/module/titan2_mt6685_rtc_dev/parameters/alarms_fired)
+    echo 0 > /sys/class/rtc/rtc0/wakealarm
+    echo $((t2 + 3)) > /sys/class/rtc/rtc0/wakealarm
+    armed=$(cat /sys/class/rtc/rtc0/wakealarm)
+    sleep 6
+    after_fired=$(cat /sys/module/titan2_mt6685_rtc_dev/parameters/alarms_fired)
+    hw_fired=$(cat /sys/module/titan2_mt6685_rtc_dev/parameters/alarms_hw_fired 2>/dev/null || echo n/a)
+    echo "RTC_NAME=$(cat /sys/class/rtc/rtc0/name)"
+    echo "RTC_T1=$t1 RTC_T2=$t2 DELTA=$((t2 - t1))"
+    echo "RTC_ALARM=armed:$armed fired:$before_fired->$after_fired hw:$hw_fired"
+    echo "STATUS=$(/usr/local/sbin/titan2-rtc status)"
+    echo "PMIF_STATS=reads:$(cat /sys/module/titan2_mt6685_rtc_dev/parameters/reads) writes:$(cat /sys/module/titan2_mt6685_rtc_dev/parameters/writes) refused:$(cat /sys/module/titan2_mt6685_rtc_dev/parameters/refused)"
+    test $((t2 - t1)) -ge 1
+    test $((after_fired - before_fired)) -ge 1
+    test "$(cat /sys/module/titan2_mt6685_rtc_dev/parameters/refused)" = "0"
+    dmesg | grep "titan2-mt6685-rtc:" | tail -n 8
+  register: native_rtc_verify
+  changed_when: true
+
+- name: Show RTC verification output
+  ansible.builtin.debug:
+    msg: "{{ native_rtc_verify.stdout_lines }}"

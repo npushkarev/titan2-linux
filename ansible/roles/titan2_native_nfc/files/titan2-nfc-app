@@ -1,0 +1,101 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""Titan 2 NFC Tag Reader app for Lomiri wrapping /usr/local/sbin/titan2-nfc."""
+import subprocess
+import sys
+
+QML = '/usr/local/share/titan2-nfc/Main.qml'
+NFC_BIN = '/usr/local/sbin/titan2-nfc'
+
+
+def main():
+    from PyQt5.QtCore import QObject, QThread, QUrl, pyqtProperty, pyqtSignal, pyqtSlot
+    from PyQt5.QtGui import QGuiApplication
+    from PyQt5.QtQuick import QQuickView
+
+    app = QGuiApplication(sys.argv)
+    app.setDesktopFileName('titan2-nfc')
+
+    class Worker(QThread):
+        finished_text = pyqtSignal(int, str)
+
+        def __init__(self, argv):
+            super().__init__()
+            self._argv = argv
+
+        def run(self):
+            done = subprocess.run(self._argv, stdin=subprocess.DEVNULL,
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                  timeout=30, check=False)
+            out = done.stdout.decode('utf-8', 'replace').strip()
+            err = done.stderr.decode('utf-8', 'replace').strip()
+            text = '\n'.join(p for p in (out, err) if p) or f'Код выхода: {done.returncode}'
+            self.finished_text.emit(done.returncode, text)
+
+    class Bridge(QObject):
+        changed = pyqtSignal()
+
+        def __init__(self):
+            super().__init__()
+            self._busy = False
+            self._output = 'Поднесите NFC-метку или карту к задней панели и нажмите «Сканировать».'
+            self._status = 'Готов'
+            self._worker = None
+
+        @pyqtProperty(bool, notify=changed)
+        def busy(self):
+            return self._busy
+
+        @pyqtProperty(str, notify=changed)
+        def statusText(self):
+            return self._status
+
+        @pyqtProperty(str, notify=changed)
+        def outputText(self):
+            return self._output
+
+        def _launch(self, label, argv):
+            if self._busy:
+                return
+            self._busy = True
+            self._status = label
+            self._output = 'Ожидание ответа от ST21NFC...'
+            self.changed.emit()
+            w = Worker(argv)
+            w.finished_text.connect(self._on_done)
+            self._worker = w
+            w.start()
+
+        def _on_done(self, code, text):
+            self._busy = False
+            self._status = 'Готово' if code == 0 else 'Метка не найдена / ошибка'
+            self._output = text
+            self._worker = None
+            self.changed.emit()
+
+        @pyqtSlot()
+        def checkInfo(self):
+            self._launch('Проверка ST21NFC...', ['sudo', '-n', NFC_BIN, 'info'])
+
+        @pyqtSlot()
+        def scanTag(self):
+            self._launch('Сканирование метки (15 с)...', ['sudo', '-n', NFC_BIN, 'poll', '--seconds', '15'])
+
+        @pyqtSlot()
+        def scanSummary(self):
+            self._launch('Безопасное сканирование (15 с)...',
+                         ['sudo', '-n', NFC_BIN, 'poll', '--seconds', '15', '--summary'])
+
+    bridge = Bridge()
+    view = QQuickView()
+    view.setResizeMode(QQuickView.SizeRootObjectToView)
+    view.rootContext().setContextProperty('nfc', bridge)
+    view.setSource(QUrl.fromLocalFile(QML))
+    if view.status() != QQuickView.Ready:
+        return 1
+    view.show()
+    return app.exec_()
+
+
+if __name__ == '__main__':
+    sys.exit(main())

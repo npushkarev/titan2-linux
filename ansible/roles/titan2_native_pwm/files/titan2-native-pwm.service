@@ -1,0 +1,13 @@
+# The PWM block's users: titan2-pwm binds the irtx-pwm node (/dev/lirc0) and keypad_led (titan2::kbd_backlight).
+# Nothing depends on it.
+[Unit]
+Description=Titan 2 IR transmitter and keyboard backlight
+DefaultDependencies=no
+Conflicts=shutdown.target
+Before=titan2-native-screen-power.service shutdown.target
+ConditionPathExists=!/sys/module/titan2_pwm
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c 'ko="/var/lib/titan2-native-dev/$(uname -r)/work/titan2-pwm/titan2-pwm.ko"; [ -f "$ko" ] || ko=/usr/local/lib/titan2-native/titan2-pwm.ko; exec /usr/sbin/insmod "$ko"'

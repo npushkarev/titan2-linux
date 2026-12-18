@@ -1,0 +1,25 @@
+From ecdcdd40f30f379d353702ce764f71466364f6a2 Mon Sep 17 00:00:00 2001
+From: Nikita Pushkarev <nikita79194106849@gmail.com>
+Date: Fri, 18 Dec 2026 09:56:39 +0300
+Subject: [PATCH 0/2] cpufreq: mediatek-hw: fix resource leak and LUT/MMIO bounds checks
+
+This two-patch series fixes a probe error-path resource leak and
+out-of-bounds LUT/MMIO accesses in drivers/cpufreq/mediatek-cpufreq-hw.c:
+
+1. Unmap base and release the memory region if mtk_cpu_create_freq_table()
+   fails during mtk_cpu_resources_init().
+2. Fix negative index (-1) out-of-bounds reads in
+   mtk_cpufreq_get_cpu_power(), bound mtk_cpufreq_hw_get() by nr_opp,
+   and validate the MMIO resource span against variant register offsets.
+
+Nikita Pushkarev (2):
+  cpufreq: mediatek-hw: fix MMIO and region leak on freq table error
+  cpufreq: mediatek-hw: fix LUT out-of-bounds reads and validate MMIO
+    span
+
+ drivers/cpufreq/mediatek-cpufreq-hw.c | 73 +++++++++++++++++++++++----
+ 1 file changed, 64 insertions(+), 9 deletions(-)
+
+-- 
+2.53.0
+

@@ -1,0 +1,154 @@
+---
+# Refresh package lists on the native phone and optionally install packages.
+#
+# Run through ansible/bin/titan2-native-apt, which opens the temporary relay, after
+# native-clock.yml has set the clock:
+#   ansible/bin/titan2-native-apt --inventory INVENTORY ansible/playbooks/native-apt.yml \
+#     -e '{"native_apt_install": ["evtest"]}'
+#
+# The initramfs of R87 and older pins six rootfs binaries by hash and refuses to boot
+# when one changes, so on those kernels the packages that own them stay on hold, and
+# the hashes are compared after every install. R89 only requires the programs to exist.
+# After an upgrade of these packages R87 and older stop at their initramfs, so the first
+# upgrade needs -e native_apt_release_holds=true on purpose:
+#   ansible/bin/titan2-native-apt --inventory INVENTORY ansible/playbooks/native-apt.yml \
+#     -e native_apt_release_holds=true -e native_apt_upgrade=true
+- name: Use apt on the native phone through the Mac relay
+  hosts: native_ram
+  gather_facts: false
+  become: false
+  any_errors_fatal: true
+  vars:
+    ansible_ssh_retries: 0
+    ansible_ssh_use_tty: false
+    native_apt_install: []
+    native_apt_upgrade: false
+    native_apt_release_holds: false
+    native_apt_cleanup: false
+    native_apt_dpkg_opts: >-
+      -o Dpkg::Options::="--force-confdef" -o Dpkg::Options::="--force-confold"
+    native_apt_boot_pins: "{{ (native_expected_release | regex_search('-r([0-9]+)$', '\\1') | first | int) < 89 }}"
+    native_apt_held:
+      - systemd
+      - udev
+      - iproute2
+      - python3.12
+      - python3.12-minimal
+      - openssh-server
+    native_apt_pins:
+      /usr/lib/systemd/systemd: afb2da22aa2419ba534b94be1c0b525440f1de6a47b6d84ed731ac6bf51f9bc9
+      /usr/bin/ip: 4430e2386b96f3614a14f5ef4b07b7547de95ede97d501bad2d0e381defcbb90
+      /usr/bin/python3.12: c86f21d0da9290ece2d7d49a3f7ed52aed59cb029abdf0ea25c79634f6cbe960
+      /usr/bin/udevadm: 02baef0e8f0221ca01319219cb36a966bca696a00958ad081132ab3493d2484d
+      /usr/lib/systemd/systemd-user-sessions: ac71fe74c6cbe777bc7f728a7e136d09ad50ecaddf58514d97b07c2293674386
+      /usr/sbin/sshd: bc370f3180a806376ddf8a010559e845d847bf5115022ff5468310f7a6f464ce
+  tasks:
+    - name: Refuse any other device
+      ansible.builtin.assert:
+        that:
+          - native_expected_serial is match('^TITAN2[0-9A-Za-z]+$')
+          - native_identity_command is string
+    - name: Check device identity
+      ansible.builtin.raw: "{{ native_identity_command }}"
+      register: native_identity_result
+      changed_when: false
+      failed_when: >-
+        native_identity_result.rc != 0 or
+        'NATIVE_RAM_SSH_IDENTITY_OK' not in native_identity_result.stdout
+      no_log: true
+    - name: Refuse to release the holds or upgrade on a kernel that pins binaries
+      ansible.builtin.assert:
+        that: not (native_apt_boot_pins and ((native_apt_release_holds | bool) or (native_apt_upgrade | bool)))
+    - name: Release the holds
+      when: native_apt_release_holds | bool
+      ansible.builtin.raw: apt-mark unhold {{ native_apt_held | map('quote') | join(' ') }}
+      changed_when: true
+    - name: Hold the packages whose binaries the boot pins
+      when: native_apt_boot_pins
+      ansible.builtin.raw: apt-mark hold {{ native_apt_held | map('quote') | join(' ') }}
+      register: native_apt_hold
+      changed_when: native_apt_hold.stdout is search('^\S+ set on hold', multiline=True)
+    - name: Refresh package lists
+      ansible.builtin.raw: >-
+        LC_ALL=C apt-get -o Acquire::Retries=1 -o Acquire::https::Timeout=30
+        -o APT::Update::Error-Mode=any update
+      register: native_apt_update
+      changed_when: false
+    - name: Show the refresh result
+      ansible.builtin.debug:
+        msg: "{{ native_apt_update.stdout_lines[-6:] }}"
+    - name: Install requested packages
+      when: native_apt_install | length > 0
+      ansible.builtin.raw: >-
+        LC_ALL=C DEBIAN_FRONTEND=noninteractive apt-get -y --no-install-recommends
+        {{ native_apt_dpkg_opts }} install
+        {{ native_apt_install | map('quote') | join(' ') }}
+      register: native_apt_result
+      changed_when: native_apt_result.stdout is not search('(^|\s)0 newly installed', multiline=True)
+    - name: Show the install result
+      when: native_apt_install | length > 0
+      ansible.builtin.debug:
+        msg: "{{ native_apt_result.stdout_lines[-10:] }}"
+    - name: Download the upgrade through the relay
+      when: native_apt_upgrade | bool
+      ansible.builtin.raw: LC_ALL=C DEBIAN_FRONTEND=noninteractive apt-get -y --no-install-recommends -d upgrade
+      changed_when: false
+    # It can restart the USB network, and dpkg must not die with the SSH session.
+    - name: Install the upgrade detached from SSH
+      when: native_apt_upgrade | bool
+      ansible.builtin.raw: >-
+        systemctl reset-failed titan2-apt-upgrade.service 2>/dev/null || true;
+        systemd-run --unit=titan2-apt-upgrade --setenv=LC_ALL=C --setenv=DEBIAN_FRONTEND=noninteractive
+        apt-get -y --no-install-recommends {{ native_apt_dpkg_opts }} upgrade
+      changed_when: true
+    - name: Wait for the upgrade to finish
+      when: native_apt_upgrade | bool
+      vars:
+        ansible_ssh_retries: 3
+      ansible.builtin.raw: systemctl is-active titan2-apt-upgrade.service || true
+      register: native_apt_upgrade_state
+      until: (native_apt_upgrade_state.stdout | trim) not in ['active', 'activating']
+      retries: 120
+      delay: 10
+      changed_when: false
+    - name: Show the upgrade result
+      when: native_apt_upgrade | bool
+      ansible.builtin.raw: journalctl -u titan2-apt-upgrade.service --no-pager -n 20 -o cat
+      register: native_apt_upgrade_log
+      changed_when: false
+    - name: Print the upgrade summary
+      when: native_apt_upgrade | bool
+      ansible.builtin.debug:
+        msg: "{{ native_apt_upgrade_log.stdout_lines[-15:] }}"
+    - name: Fail if the detached upgrade failed
+      when: native_apt_upgrade | bool
+      ansible.builtin.assert:
+        that: (native_apt_upgrade_state.stdout | trim) != 'failed'
+        fail_msg: "titan2-apt-upgrade.service failed: {{ native_apt_upgrade_log.stdout_lines[-10:] }}"
+    - name: Remove unneeded packages and clean apt cache
+      when: native_apt_cleanup | bool
+      ansible.builtin.raw: >-
+        LC_ALL=C DEBIAN_FRONTEND=noninteractive apt-get -y autoremove &&
+        LC_ALL=C apt-get autoclean &&
+        LC_ALL=C apt-get clean
+      register: native_apt_cleanup_result
+      changed_when: native_apt_cleanup_result.stdout is not search('(^|\s)0 to remove', multiline=True)
+    - name: Read the pinned binaries
+      when: native_apt_boot_pins
+      ansible.builtin.raw: sha256sum {{ native_apt_pins.keys() | map('quote') | join(' ') }}
+      register: native_apt_hashes
+      changed_when: false
+    - name: Refuse to continue when a pinned binary changed
+      when: native_apt_boot_pins
+      ansible.builtin.assert:
+        that: (item.value + '  ' + item.key) in native_apt_hashes.stdout_lines
+        fail_msg: "{{ item.key }} changed: the next boot would stop in the initramfs"
+        quiet: true
+      loop: "{{ native_apt_pins | dict2items }}"
+      loop_control:
+        label: "{{ item.key }}"
+    - name: Check the package database
+      ansible.builtin.raw: dpkg --audit
+      register: native_dpkg_audit
+      changed_when: false
+      failed_when: native_dpkg_audit.rc != 0 or (native_dpkg_audit.stdout | trim | length) > 0

@@ -1,0 +1,15 @@
+---
+# Installs the users of the PWM block on R89: titan2-pwm.ko gives /dev/lirc0 (the IR transmitter) and the LED
+# titan2::kbd_backlight, loaded at every boot, and the ir tool sends remote-control codes. Build the module first
+# with platform-driver/native-pwm/kernel/build.sh ~/.cache/titan2-native/pwm.
+#   ansible-playbook -i ~/.config/titan2-native/inventory.json ansible/playbooks/native-pwm.yml
+- name: Install the Titan 2 IR transmitter and keyboard backlight
+  hosts: native_ram
+  gather_facts: false
+  become: false
+  any_errors_fatal: true
+  vars:
+    ansible_ssh_retries: 0
+    ansible_ssh_use_tty: false
+  roles:
+    - titan2_native_pwm

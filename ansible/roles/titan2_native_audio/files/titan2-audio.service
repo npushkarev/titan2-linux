@@ -1,0 +1,10 @@
+[Unit]
+Description=The sound card: the audio block, the MT6369 codec and the earpiece and microphone routes
+After=titan2-native-bringup.service
+# The haptics service picks its backend once, at its start, and the vibration motor's device comes from these modules.
+Before=hfd-service.service titan2-native-lomiri.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/libexec/titan2-native/audio-load

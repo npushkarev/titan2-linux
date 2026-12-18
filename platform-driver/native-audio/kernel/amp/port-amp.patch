@@ -1,0 +1,283 @@
+diff -ruN a/ansible/roles/titan2_native_audio/defaults/main.yml b/ansible/roles/titan2_native_audio/defaults/main.yml
+--- a/ansible/roles/titan2_native_audio/defaults/main.yml
++++ b/ansible/roles/titan2_native_audio/defaults/main.yml
+@@ -5,3 +5,5 @@
+ # The built modules are not in Git. platform-driver/native-audio/README.md says how to make them.
+ native_audio_dir: "{{ lookup('env', 'HOME') }}/.cache/titan2-native/audio"
+ native_audio_modules_sha256: 312b80403532cca3a9c1c53a6efc7a381fa13035b2cc93a18d5417c33e46d764
++# Stock's vendor/firmware/frsm-spk1.bin, which is not in Git either: it goes in native_audio_dir next to the modules.
++native_audio_amp_parameters_sha256: 0a15dae1890e08a2948e691b4c4567555267cfa88c4bb340eafb4418335b4f81
+diff -ruN a/ansible/roles/titan2_native_audio/files/audio-load b/ansible/roles/titan2_native_audio/files/audio-load
+--- a/ansible/roles/titan2_native_audio/files/audio-load
++++ b/ansible/roles/titan2_native_audio/files/audio-load
+@@ -23,11 +23,18 @@
+ 	echo 11050000.syscon > /sys/bus/platform/drivers/titan2-supplier-stub/bind
+ fi
+ for module in soundcore snd snd-timer snd-pcm snd-soc-core mtk-afe-external snd-soc-mtk-common snd-soc-mt6878-afe \
+-	t2-mt6369-pmif snd-soc-mt6369 mtk-sp-spk-amp mt6878-mt6369; do
++	t2-mt6369-pmif snd-soc-mt6369 mtk-sp-spk-amp; do
+ 	insmod "$modules/$module.ko" || {
+ 		echo "could not load $module" >&2
+ 		exit 1
+ 	}
+ done
++# The amp must come before the machine driver, which does not retry. Without it the card still comes up, on dummy
++# speaker links, with the earpiece and the microphone as they were.
++insmod "$modules/snd-soc-t2-fs19.ko" || echo "no speaker amp: the card comes up without it" >&2
++insmod "$modules/mt6878-mt6369.ko" || {
++	echo "could not load mt6878-mt6369" >&2
++	exit 1
++}
+ rm -f "$mark"
+ sync
+diff -ruN a/ansible/roles/titan2_native_audio/tasks/main.yml b/ansible/roles/titan2_native_audio/tasks/main.yml
+--- a/ansible/roles/titan2_native_audio/tasks/main.yml
++++ b/ansible/roles/titan2_native_audio/tasks/main.yml
+@@ -23,6 +23,15 @@
+     checksum_algorithm: sha256
+   register: native_audio_archive
+   failed_when: not native_audio_archive.stat.exists or native_audio_archive.stat.checksum != native_audio_modules_sha256
++- name: Check the speaker amp's parameter file on the Mac
++  delegate_to: localhost
++  ansible.builtin.stat:
++    path: "{{ native_audio_dir }}/frsm-spk1.bin"
++    checksum_algorithm: sha256
++  register: native_audio_amp_parameters
++  failed_when: >-
++    not native_audio_amp_parameters.stat.exists or
++    native_audio_amp_parameters.stat.checksum != native_audio_amp_parameters_sha256
+ - name: Check the mixer program, from native-apt.yml
+   ansible.builtin.raw: dpkg-query -W alsa-utils
+   changed_when: false
+@@ -34,6 +43,7 @@
+   loop:
+     - { path: /usr/local/libexec/titan2-native, mode: '0755' }
+     - { path: /var/lib/titan2-audio, mode: '0700' }
++    - { path: /lib/firmware, mode: '0755' }
+     - { path: "{{ native_kernel_root }}/work/titan2-audio", mode: '0700' }
+     - { path: "/etc/systemd/system/{{ native_audio_target.stdout | trim }}.wants", mode: '0755' }
+     - { path: /etc/systemd/system/titan2-native.target.wants, mode: '0755' }
+@@ -47,6 +57,11 @@
+     - { src: "{{ native_repo_root }}/platform-driver/native-audio/owner/titan2-modem-audio", dest: titan2-modem-audio }
+   loop_control:
+     label: "{{ item.dest }}"
++- name: Install the speaker amp's parameter file
++  ansible.builtin.copy:
++    src: "{{ native_audio_dir }}/frsm-spk1.bin"
++    dest: /lib/firmware/frsm-spk1.bin
++    mode: '0644'
+ - name: Unpack the modules
+   ansible.builtin.unarchive:
+     src: "{{ native_audio_dir }}/audio-modules-{{ native_expected_release }}.tar.gz"
+diff -ruN a/platform-driver/native-audio/kernel/inside.sh b/platform-driver/native-audio/kernel/inside.sh
+--- a/platform-driver/native-audio/kernel/inside.sh
++++ b/platform-driver/native-audio/kernel/inside.sh
+@@ -74,6 +74,9 @@
+ cp -R /port/compat/. "$VW/stubs/"
+ cp /port/t2_aud_power.c "$VW/sound/soc/mediatek/mt6878/"
+ cp /port/t2-mt6369-pmif.c "$VW/sound/soc/codecs/"
++cp /port/amp/t2-fs19.c /port/amp/t2_fs19_fw.c /port/amp/t2_fs19_fw.h /port/amp/t2_fs19_board.h /port/amp/t2-amp-id.c \
++	/port/amp/t2_fw.c /port/amp/t2_fw_shim.h "$VW/sound/soc/codecs/"
++cp /port/amp/t2_aud_apll2.c "$VW/sound/soc/mediatek/mt6878/"
+ python3 -I -B /port/port.py "$VW"
+ 
+ cat > "$W/Kbuild" <<X
+@@ -95,16 +98,17 @@
+ X
+ cat > "$VW/sound/soc/mediatek/mt6878/Kbuild" <<X
+ obj-m += snd-soc-mt6878-afe.o mt6878-mt6369.o
+-snd-soc-mt6878-afe-objs := mt6878-afe-pcm.o mt6878-afe-clk.o mt6878-afe-gpio.o mt6878-dai-adda.o mt6878-afe-control.o mt6878-dai-i2s.o mt6878-dai-hw-gain.o mt6878-dai-src.o mt6878-dai-pcm.o mt6878-dai-hostless.o mt6878-misc-control.o mt6878-afe-cm.o t2_aud_power.o
++snd-soc-mt6878-afe-objs := mt6878-afe-pcm.o mt6878-afe-clk.o mt6878-afe-gpio.o mt6878-dai-adda.o mt6878-afe-control.o mt6878-dai-i2s.o mt6878-dai-hw-gain.o mt6878-dai-src.o mt6878-dai-pcm.o mt6878-dai-hostless.o mt6878-misc-control.o mt6878-afe-cm.o t2_aud_power.o t2_aud_apll2.o
+ X
+ cat > "$VW/sound/soc/codecs/Kbuild" <<X
+-obj-m += snd-soc-mt6369.o t2-mt6369-pmif.o
++obj-m += snd-soc-mt6369.o t2-mt6369-pmif.o snd-soc-t2-fs19.o t2-amp-id.o
+ snd-soc-mt6369-objs := mt6369.o
++snd-soc-t2-fs19-objs := t2-fs19.o t2_fs19_fw.o t2_fw.o
+ X
+ cd "$W"
+ make -k -s -C "$S" "O=$S" ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- LOCALVERSION= -j"$(nproc)" KBUILD_MODPOST_WARN=1 M="$W" modules > /tmp/build.log 2>&1 || true
+ grep -E 'error:|fatal error|undefined!' /tmp/build.log | cut -c1-200 | head -30 || true
+ find "$W" -name '*.ko' -exec cp {} /out/ \;
+-for name in soundcore snd snd-timer snd-pcm snd-soc-core mtk-afe-external snd-soc-mtk-common snd-soc-mt6878-afe t2-mt6369-pmif snd-soc-mt6369 mtk-sp-spk-amp mt6878-mt6369; do
++for name in soundcore snd snd-timer snd-pcm snd-soc-core mtk-afe-external snd-soc-mtk-common snd-soc-mt6878-afe t2-mt6369-pmif snd-soc-mt6369 mtk-sp-spk-amp snd-soc-t2-fs19 t2-amp-id mt6878-mt6369; do
+ 	[ -f "/out/$name.ko" ] || { echo "missing $name.ko"; tail -20 /tmp/build.log | cut -c1-200; exit 1; }
+ done
+diff -ruN a/platform-driver/native-audio/kernel/port.py b/platform-driver/native-audio/kernel/port.py
+--- a/platform-driver/native-audio/kernel/port.py
++++ b/platform-driver/native-audio/kernel/port.py
+@@ -159,3 +159,43 @@
+ sub(CODEC, r'(priv->dev = &pdev->dev;\n)', r'''\1	priv->dc_trim.calibrated = true;
+ 	priv->ana_gain[AUDIO_ANALOG_VOLUME_HSOUTL] = DL_GAIN_N_10DB;
+ ''', count=1)
++
++# The speaker amp. Its codec, amp/t2-fs19.c, reports this type once it is registered, and only then does
++# mtk_spk_update_info() rename the I2SOUT4 and I2SIN4 links to what the machine driver looks for in the device tree. A
++# failed amp leaves them on their dummy codec, and the earpiece does not notice. The name is stock's, from its machine
++# module.
++sub('sound/soc/mediatek/common/mtk-sp-spk-amp.h', r'(\tMTK_SPK_MEDIATEK_RT5512,\n)', r'\1\tMTK_SPK_FSM_FS19XX,\n',
++    count=1)
++sub(MACHINE, r'(MTK_SPK_GOODIX_TFA98XX_STR)\};', r'\1,\n\t\t\t\t\t\t  "MTK_SPK_FSM_FS19XX"};', count=1)
++
++# I2S to the amp runs from APLL2, and nothing in this kernel provides it: the driver's clocks are NULL, so its calls for
++# them do nothing, unlike the writes it makes to its own block. The register work is in amp/t2_aud_apll2.c. A return
++# from mt6878_apll2_enable() is ignored by its caller, so a refused clock means a stream that does not move, not a hang.
++AFE_CLK = 'sound/soc/mediatek/mt6878/mt6878-afe-clk.c'
++sub(AFE_CLK, r'(static DEFINE_MUTEX\(mutex_request_dram\);\n)', r'''\1
++int t2_apll2_on(struct regmap *top, struct regmap *apmixed);
++void t2_apll2_off(struct regmap *top, struct regmap *apmixed);
++void t2_mck_on(struct regmap *top);
++void t2_mck_off(struct regmap *top);
++''', count=1)
++sub(AFE_CLK, r'(int mt6878_apll2_enable\(struct mtk_base_afe \*afe\)\n\{\n\tstruct mt6878_afe_private \*afe_priv = afe->platform_priv;\n\tint ret;\n)',
++    r'''\1
++	ret = t2_apll2_on(afe_priv->topckgen, afe_priv->apmixed);
++	if (ret)
++		return ret;
++''', count=1)
++sub(AFE_CLK, r'(void mt6878_apll2_disable\(struct mtk_base_afe \*afe\)\n\{.*?apll2_mux_setting\(afe, false\);\n)',
++    r'\1\tt2_apll2_off(afe_priv->topckgen, afe_priv->apmixed);\n', count=1, flags=re.S)
++sub(AFE_CLK, r'(\t/\* select apll \*/\n)', r'''	if (mck_id == MT6878_I2SIN1_MCK && apll == MT6878_APLL2)
++		t2_mck_on(afe_priv->topckgen);
++
++\1''', count=1)
++sub(AFE_CLK, r'(\tif \(m_sel_id >= 0\)\n\t\tclk_disable_unprepare\(afe_priv->clk\[m_sel_id\]\);\n)', r'''\1	if (mck_id == MT6878_I2SIN1_MCK)
++		t2_mck_off(afe_priv->topckgen);
++''', count=1)
++
++# Stock's module has no trigger in these ops: only the DAPM supply turns the I2S blocks on and off. With this source's
++# trigger BCK stops at the stream's stop, before the amp gets its mute, and the amp then waits for its off state with no
++# clock, which stock never asks of it.
++sub('sound/soc/mediatek/mt6878/mt6878-dai-i2s.c', r'(\.set_sysclk = mtk_dai_i2s_set_sysclk,\n)\t\.trigger = mtk_dai_etdm_trigger,\n',
++    r'\1', count=1)
+diff -ruN a/platform-driver/native-audio/owner/test_audio.py b/platform-driver/native-audio/owner/test_audio.py
+--- a/platform-driver/native-audio/owner/test_audio.py
++++ b/platform-driver/native-audio/owner/test_audio.py
+@@ -94,6 +94,18 @@
+         self.assertEqual(self.started, [102, 101])         # stock starts playback first
+         self.assertEqual(self.ids(), [audio.SPEECH_ON, audio.SET_DOWNLINK_GAIN, audio.SET_UPLINK_GAIN])
+ 
++    def test_on_the_speaker_the_echo_reference_opens_first_and_the_modem_is_told(self):
++        self.speech.speaker_wanted = lambda: True
++        self.speech.follow(['active'])
++        self.assertEqual(self.mixers, [audio.SPEAKER_ROUTE_ON])
++        self.assertEqual(self.opened, [audio.ECHO_PLAYBACK, audio.ECHO_CAPTURE, audio.HOSTLESS_CAPTURE, audio.HOSTLESS_PLAYBACK])
++        self.assertEqual(self.started, [101, 102, 104, 103])
++        self.assertEqual(self.written[0][22:150], audio.speech_info(True))
++        self.assertEqual((struct.unpack_from('<H', self.written[0], 32)[0], self.written[0][38]), (3, 22))
++        self.speech.follow([])
++        self.assertEqual(self.closed, [101, 102, 103, 104])
++        self.assertEqual(self.mixers[-1], audio.SPEAKER_ROUTE_OFF)
++
+     def test_going_off_tells_the_modem_first(self):
+         self.speech.follow(['active'])
+         self.written.clear()
+diff -ruN a/platform-driver/native-audio/owner/titan2-modem-audio b/platform-driver/native-audio/owner/titan2-modem-audio
+--- a/platform-driver/native-audio/owner/titan2-modem-audio
++++ b/platform-driver/native-audio/owner/titan2-modem-audio
+@@ -21,6 +21,10 @@
+ RAW_AUDIO = '/dev/ccci_raw_audio'
+ HOSTLESS_PLAYBACK = '/dev/snd/pcmC0D33p'
+ HOSTLESS_CAPTURE = '/dev/snd/pcmC0D33c'
++ECHO_PLAYBACK = '/dev/snd/pcmC0D35p'
++ECHO_CAPTURE = '/dev/snd/pcmC0D35c'
++# A call that starts while this exists uses the speaker. Nothing in the phone's interface sets it yet.
++SPEAKER_FLAG = '/run/titan2-audio-speaker'
+ CARD = '/proc/asound/card0/id'
+ BUS_NAME = 'org.titan2.Phone'
+ OBJECT_PATH = '/org/titan2/Phone'
+@@ -52,6 +56,18 @@
+ ROUTE_OFF = (('RCV Mux', 'Open'), ('PGA_L_Mux', 'Open'), ('ADC_L_Mux', 'Idle'),
+              ('ADDA_DL_CH1 PCM_1_CAP_CH1', '0'), ('ADDA_DL_CH2 PCM_1_CAP_CH1', '0'),
+              ('PCM_1_PB_CH1 ADDA_UL_CH1', '0'), ('PCM_1_PB_CH2 ADDA_UL_CH2', '0'))
++# Stock's audio_device.xml: ADDA_UL_TO_MD1, builtin_Mic_SingleMic, I2S1_HD_ON, MD1_TO_I2S1, MD1_ECHO_REF_I2S2_ON. The last
++# two are the VOICE scene of its audio_frsm_params.xml.
++SPEAKER_ROUTE_ON = (('PCM_1_PB_CH1 ADDA_UL_CH1', '1'), ('PCM_1_PB_CH2 ADDA_UL_CH2', '1'),
++                    ('MISO0_MUX', 'UL1_CH1'), ('MISO1_MUX', 'UL1_CH1'), ('ADC_L_Mux', 'Left Preamplifier'), ('PGA_L_Mux', 'AIN0'),
++                    ('PGA1 Volume', str(MIC_GAIN)), ('I2SOUT4_HD_Mux', 'Low_Jitter'),
++                    ('I2SOUT4_CH1 PCM_1_CAP_CH1', '1'), ('I2SOUT4_CH2 PCM_1_CAP_CH1', '1'),
++                    ('PCM_1_PB_CH4 I2SIN4_CH1', '1'), ('PCM_1_PB_CH5 I2SIN4_CH2', '1'),
++                    ('SPK1 FSAMP Scene', 'VOICE'), ('SPK1 FSAMP DAC_Port Switch', '1'))
++SPEAKER_ROUTE_OFF = (('SPK1 FSAMP DAC_Port Switch', '0'), ('PGA_L_Mux', 'Open'), ('ADC_L_Mux', 'Idle'),
++                     ('PCM_1_PB_CH4 I2SIN4_CH1', '0'), ('PCM_1_PB_CH5 I2SIN4_CH2', '0'),
++                     ('I2SOUT4_CH1 PCM_1_CAP_CH1', '0'), ('I2SOUT4_CH2 PCM_1_CAP_CH1', '0'),
++                     ('I2SOUT4_HD_Mux', 'Normal'), ('PCM_1_PB_CH1 ADDA_UL_CH1', '0'), ('PCM_1_PB_CH2 ADDA_UL_CH2', '0'))
+ # ALSA's interface, from include/uapi/sound/asound.h.
+ PCM_HW_PARAMS, PCM_SW_PARAMS, PCM_PREPARE, PCM_START = 0xc2604111, 0xc0884113, 0x4140, 0x4142
+ HW_PARAMS_SIZE, SW_PARAMS_SIZE = 608, 136
+@@ -83,11 +99,15 @@
+     return None
+ 
+ 
+-def speech_info():
+-    """sph_info_t for the earpiece, as stock fills it, but with no SCP and no parameter blob: the modem's defaults."""
++def speech_info(speaker=False):
++    """sph_info_t as stock fills it, but with no SCP and no parameter blob: the modem's defaults. On the speaker the modem
++    also gets stock's external device 3 and microphone delay 22, for its echo cancelling."""
+     info = bytearray(128)
+     info[2] = RATE_48K
+     info[4] = SHARE_MEMORY_TYPE
++    if speaker:
++        struct.pack_into('<H', info, 10, 3)
++        info[16] = 22
+     struct.pack_into('<H', info, 18, 3)
+     struct.pack_into('<12H', info, 28, 0x0, 0xdabd, 0x7918, 0x2a00, 0x8001, 0, 0, 0, 0, 0, 0, 0)
+     info[84] = 1
+@@ -188,13 +208,16 @@
+ class Speech:
+     """Follows the calls. Everything that touches the system comes in through the arguments, so the tests need none."""
+ 
+-    def __init__(self, write, read_ack, mixers=set_mixers, open_stream=open_hostless, start_stream=start, close=os.close):
++    def __init__(self, write, read_ack, mixers=set_mixers, open_stream=open_hostless, start_stream=start, close=os.close,
++                 speaker_wanted=lambda: os.path.exists(SPEAKER_FLAG)):
+         self.write = write
+         self.read_ack = read_ack
+         self.mixers = mixers
+         self.open_stream = open_stream
+         self.start_stream = start_stream
+         self.close = close
++        self.speaker_wanted = speaker_wanted
++        self.speaker = False
+         self.up = False
+         self.streams = []
+ 
+@@ -218,19 +241,25 @@
+ 
+     def turn_on(self):
+         self.up = True
+-        if not self.mixers(ROUTE_ON):
++        self.speaker = self.speaker_wanted()
++        if not self.mixers(SPEAKER_ROUTE_ON if self.speaker else ROUTE_ON):
+             log('the route is not whole')
+         try:
+-            self.streams = [self.open_stream(HOSTLESS_CAPTURE), self.open_stream(HOSTLESS_PLAYBACK)]
+-            for fd in reversed(self.streams):
++            if self.speaker:    # the echo reference runs before the modem's stream, as stock's speakerOn does
++                self.streams = [self.open_stream(ECHO_PLAYBACK), self.open_stream(ECHO_CAPTURE)]
++                for fd in self.streams:
++                    self.start_stream(fd)
++            pair = [self.open_stream(HOSTLESS_CAPTURE), self.open_stream(HOSTLESS_PLAYBACK)]
++            self.streams = self.streams + pair
++            for fd in reversed(pair):
+                 self.start_stream(fd)
+         except OSError as e:
+             log('the audio path did not open: %s' % e.strerror)
+             self.close_streams()
+-            self.mixers(ROUTE_OFF)
++            self.mixers(SPEAKER_ROUTE_OFF if self.speaker else ROUTE_OFF)
+             self.up = False
+             return
+-        self.write(payload(SPEECH_ON, PAYLOAD_INFO, speech_info()))
++        self.write(payload(SPEECH_ON, PAYLOAD_INFO, speech_info(self.speaker)))
+         if not self.read_ack(SPEECH_ON | ACK_BIT):
+             log('the modem did not confirm speech on')
+         self.write(mailbox(SET_DOWNLINK_GAIN, DOWNLINK_GAIN))
+@@ -243,7 +272,7 @@
+         if not self.read_ack(SPEECH_OFF | ACK_BIT):
+             log('the modem did not confirm speech off')
+         self.close_streams()
+-        self.mixers(ROUTE_OFF)
++        self.mixers(SPEAKER_ROUTE_OFF if self.speaker else ROUTE_OFF)
+         log('speech off')
+ 
+     def close_streams(self):

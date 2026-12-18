@@ -1,0 +1,380 @@
+---
+- name: Refuse any other device
+  ansible.builtin.assert:
+    that:
+      - native_expected_serial is match('^TITAN2[0-9A-Za-z]+$')
+      - native_identity_command is string
+  tags: [always]
+- name: Check device identity
+  ansible.builtin.raw: "{{ native_identity_command }}"
+  register: native_session_identity
+  changed_when: false
+  failed_when: >-
+    native_session_identity.rc != 0 or
+    'NATIVE_RAM_SSH_IDENTITY_OK' not in native_session_identity.stdout
+  tags: [always]
+- name: Read the boot target of this kernel
+  ansible.builtin.raw: >-
+    t=$(tr '\0' '\n' < /proc/1/cmdline | sed -n 's/^--unit=//p');
+    echo "${t:-titan2-native.target}"
+  register: native_session_target
+  changed_when: false
+  failed_when: native_session_target.stdout | trim is not match('^(native-r[0-9]+|titan2-native)\.target$')
+- name: Choose the boot targets and units
+  ansible.builtin.set_fact:
+    native_session_targets: "{{ [native_session_target.stdout | trim, 'titan2-native.target'] | unique }}"
+    native_session_boot_units:
+      - "{{ 'titan2-native-lomiri.service' if native_session_screen == 'lomiri' else 'titan2-native-screen.service' }}"
+      - titan2-native-save-clock.timer
+      - titan2-thermald.service
+- name: Build the modules
+  ansible.builtin.include_tasks: module.yml
+  loop: "{{ native_session_modules }}"
+  loop_control:
+    loop_var: native_session_module
+    label: "{{ native_session_module.name }}"
+- name: Install the GPU firmware and Mesa
+  ansible.builtin.include_tasks: gpu.yml
+- name: Upload the modules
+  ansible.builtin.copy:
+    src: "{{ native_build_dir }}/"
+    dest: "{{ native_kernel_root }}/work/"
+    mode: '0644'
+    directory_mode: '0700'
+- name: Create the tool output directory on the build host
+  delegate_to: localhost
+  ansible.builtin.file:
+    path: "{{ native_tools_dir }}"
+    state: directory
+    mode: '0755'
+  tags: [thermald]
+- name: Build the heat guard on the build host
+  delegate_to: localhost
+  ansible.builtin.command:
+    argv:
+      - docker
+      - run
+      - --rm
+      - --network=none
+      - -v
+      - "{{ native_repo_root }}/platform-driver/native-thermal:/src:ro"
+      - -v
+      - "{{ native_tools_dir }}:/out"
+      - "{{ native_builder_image }}"
+      - aarch64-linux-gnu-gcc
+      - -O2
+      - -Wall
+      - -Wextra
+      - -Werror
+      - -static
+      - -pthread
+      - -o
+      - /out/titan2-thermald
+      - /src/titan2-thermald.c
+  changed_when: true
+  tags: [thermald]
+- name: Build LVTS thermal and MCUPM kernel module against running kernel SDK
+  delegate_to: localhost
+  ansible.builtin.command:
+    argv:
+      - "{{ native_repo_root }}/ansible/bin/titan2-native-build"
+      - "{{ native_expected_release }}"
+      - titan2-thermal-dev
+      - "{{ lookup('env', 'HOME') }}/.cache/titan2-native/{{ native_expected_release }}/titan2-thermal-dev"
+      - "{{ native_repo_root }}/platform-driver/native-thermal/kernel/Makefile"
+      - "{{ native_repo_root }}/platform-driver/native-thermal/kernel/lvts-core.h"
+      - "{{ native_repo_root }}/platform-driver/native-thermal/kernel/lvts-core.c"
+      - "{{ native_repo_root }}/platform-driver/native-thermal/kernel/titan2-thermal.c"
+  changed_when: true
+  tags: [thermald]
+- name: Create thermal kernel module directory
+  ansible.builtin.file:
+    path: "/var/lib/titan2-native-dev/{{ native_expected_release }}/work/titan2-thermal-dev"
+    state: directory
+    mode: '0755'
+  tags: [thermald]
+- name: Upload LVTS thermal and MCUPM kernel module
+  ansible.builtin.copy:
+    src: "{{ lookup('env', 'HOME') }}/.cache/titan2-native/{{ native_expected_release }}/titan2-thermal-dev/titan2-thermal-dev.ko"
+    dest: "/var/lib/titan2-native-dev/{{ native_expected_release }}/work/titan2-thermal-dev/titan2-thermal-dev.ko"
+    mode: '0644'
+  register: native_thermal_ko
+  tags: [thermald]
+- name: Install the thermal module loader
+  ansible.builtin.copy:
+    src: "{{ native_repo_root }}/platform-driver/native-thermal/titan2-thermal-load"
+    dest: /usr/local/libexec/titan2-native/titan2-thermal-load
+    mode: '0755'
+  register: native_thermal_loader
+  tags: [thermald]
+- name: Install the heat guard
+  ansible.builtin.copy:
+    src: "{{ native_tools_dir }}/titan2-thermald"
+    dest: /usr/local/sbin/titan2-thermald
+    mode: '0755'
+  register: native_thermald_bin
+  tags: [thermald]
+- name: Install the heat guard unit
+  ansible.builtin.copy:
+    src: "{{ native_repo_root }}/platform-driver/native-thermal/titan2-thermald.service"
+    dest: /etc/systemd/system/titan2-thermald.service
+    mode: '0644'
+  register: native_thermald_unit
+  tags: [thermald]
+- name: Reload thermal kernel module and restart the heat guard when updated
+  when: native_thermald_bin is changed or native_thermald_unit is changed or native_thermal_ko is changed or native_thermal_loader is changed
+  ansible.builtin.raw: |
+    set -eu
+    systemctl daemon-reload
+    systemctl stop titan2-thermald.service 2>/dev/null || true
+    if [ -d /sys/module/titan2_thermal_dev ]; then
+      rmmod titan2_thermal_dev
+    fi
+    systemctl start titan2-thermald.service
+    sleep 1
+    systemctl is-active titan2-thermald.service
+    test -f /sys/devices/platform/titan2-thermal/temp_max_mc
+    echo "THERMAL_CAL=$(cat /sys/devices/platform/titan2-thermal/calibrated) MAX_MC=$(cat /sys/devices/platform/titan2-thermal/temp_max_mc) CLOCKS=$(cat /sys/devices/platform/titan2-thermal/clocks_khz)"
+  changed_when: true
+  tags: [thermald]
+- name: Create the program and configuration directories
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    mode: '0755'
+  loop:
+    - /usr/local/libexec/titan2-native
+    - /etc/titan2-native
+    - /var/lib/titan2-native
+    - /etc/systemd/system/{{ native_session_target.stdout | trim }}.wants
+    - /etc/systemd/system/titan2-native.target.wants
+# Before bringup can load the power key: without these two a press can power the phone off.
+- name: Install the keyboard udev rule
+  ansible.builtin.copy:
+    src: 80-titan2-input.rules
+    dest: /etc/udev/rules.d/80-titan2-input.rules
+    mode: '0644'
+- name: Create the logind configuration directory
+  ansible.builtin.file:
+    path: /etc/systemd/logind.conf.d
+    state: directory
+    mode: '0755'
+- name: Keep logind from powering off on the power key
+  ansible.builtin.copy:
+    src: titan2-power-key.conf
+    dest: /etc/systemd/logind.conf.d/titan2-power-key.conf
+    mode: '0644'
+- name: Install the programs
+  ansible.builtin.copy:
+    src: "{{ item }}"
+    dest: /usr/local/libexec/titan2-native/{{ item }}
+    mode: '0755'
+  loop: [bringup, gpu-up, save-clock, screen-on, screen-terminal]
+  tags: [bringup-scripts]
+- name: Build the screen power daemon on the build host
+  delegate_to: localhost
+  ansible.builtin.command:
+    argv:
+      - "{{ native_repo_root }}/platform-driver/native-screen-power/daemon/build.sh"
+      - "{{ native_tools_dir }}"
+  changed_when: true
+  tags: [screen-power]
+- name: Install the screen power daemon
+  ansible.builtin.copy:
+    src: "{{ native_tools_dir }}/screen-powerd"
+    dest: /usr/local/libexec/titan2-native/screen-powerd
+    mode: '0755'
+  tags: [screen-power]
+# Only on request (--tags input-sleep): hot-reloads titan2-keyboard-dev, titan2-trackpad-dev and
+# titan2-rmi-i2c so their sysfs sleep attributes take effect immediately, and smoke-tests titan2-touch-rail.
+- name: Hot-reload keyboard, trackpad and front touch modules and verify touch-rail SPMI lock
+  ansible.builtin.raw: |
+    set -eu
+    insmod "{{ native_kernel_root }}/work/titan2-touch-rail/titan2-touch-rail.ko" enable=0
+    rmmod titan2_touch_rail
+
+    kbd_adapter=$(basename /sys/bus/platform/devices/11e01000.i2c/i2c-*)
+    kbd_num=${kbd_adapter#i2c-}
+    if [ -e "/sys/bus/i2c/devices/${kbd_num}-0058" ]; then
+      echo 0x58 > "/sys/bus/i2c/devices/${kbd_adapter}/delete_device"
+    fi
+    if [ -d /sys/module/titan2_keyboard_dev ]; then
+      rmmod titan2_keyboard_dev
+    fi
+    insmod "{{ native_kernel_root }}/work/titan2-keyboard-dev/titan2-keyboard-dev.ko"
+    echo titan2-aw9523 0x58 > "/sys/bus/i2c/devices/${kbd_adapter}/new_device"
+
+    pad_adapter=$(basename /sys/bus/platform/devices/11c22000.i2c/i2c-*)
+    pad_num=${pad_adapter#i2c-}
+    if [ -e "/sys/bus/i2c/devices/${pad_num}-0020" ]; then
+      echo 0x20 > "/sys/bus/i2c/devices/${pad_adapter}/delete_device"
+    fi
+    if [ -d /sys/module/titan2_trackpad_dev ]; then
+      rmmod titan2_trackpad_dev
+    fi
+    insmod "{{ native_kernel_root }}/work/titan2-trackpad-dev/titan2-trackpad-dev.ko"
+    echo titan2-trackpad 0x20 > "/sys/bus/i2c/devices/${pad_adapter}/new_device"
+
+    touch_adapter=$(basename /sys/bus/platform/devices/11c20000.i2c/i2c-*)
+    touch_num=${touch_adapter#i2c-}
+    if [ -e "/sys/bus/i2c/devices/${touch_num}-0067" ]; then
+      echo 0x67 > "/sys/bus/i2c/devices/${touch_adapter}/delete_device"
+    fi
+    if [ -d /sys/module/titan2_rmi_i2c ]; then
+      rmmod titan2_rmi_i2c
+    fi
+    insmod "{{ native_kernel_root }}/work/titan2-rmi-i2c/titan2-rmi-i2c.ko" soft_reset=0
+    echo titan2-touch 0x67 > "/sys/bus/i2c/devices/${touch_adapter}/new_device"
+
+    # Recreating input nodes invalidates FDs held by Lomiri/Mir and resets their
+    # owner to root; restart the Lomiri session cleanly so touch/kbd/trackpad stay live.
+    if systemctl -q is-active titan2-lomiri-session.service; then
+      /usr/local/libexec/titan2-native/start-lomiri
+    fi
+  changed_when: true
+  tags: [never, input-sleep]
+# Only on request (--tags screen-power): a restart lights the panel and lets the input go (ExecStopPost screen-on),
+# then the new daemon takes the screen. Display-on requests held by clients of the old one are gone.
+- name: Restart the screen power daemon
+  ansible.builtin.raw: systemctl restart titan2-native-screen-power.service && systemctl is-active titan2-native-screen-power.service
+  changed_when: true
+  tags: [never, screen-power]
+# Only on request (--tags gauge): rebuilds and hot-reloads titan2-gauge-dev on I2C11 0x55, then restarts upowerd.
+- name: Build titan2-gauge-dev against the running kernel SDK
+  delegate_to: localhost
+  ansible.builtin.command:
+    argv:
+      - "{{ native_repo_root }}/ansible/bin/titan2-native-build"
+      - "{{ native_expected_release }}"
+      - titan2-gauge-dev
+      - "{{ native_build_dir }}/titan2-gauge-dev"
+      - "{{ native_repo_root }}/platform-driver/native-keyboard-dev/fuel-gauge/gauge/"
+  changed_when: true
+  tags: [never, gauge]
+- name: Upload titan2-gauge-dev module
+  ansible.builtin.copy:
+    src: "{{ native_build_dir }}/titan2-gauge-dev/titan2-gauge-dev.ko"
+    dest: "{{ native_kernel_root }}/work/titan2-gauge-dev/titan2-gauge-dev.ko"
+    mode: '0644'
+  tags: [never, gauge]
+- name: Hot-reload titan2-gauge-dev and refresh UPower
+  ansible.builtin.raw: |
+    set -eu
+    adapter=$(basename /sys/bus/platform/devices/11d71000.i2c/i2c-*)
+    num=${adapter#i2c-}
+    if [ -e "/sys/bus/i2c/devices/${num}-0055" ]; then
+      echo 0x55 > "/sys/bus/i2c/devices/${adapter}/delete_device"
+    fi
+    if [ -d /sys/module/titan2_gauge_dev ]; then
+      rmmod titan2_gauge_dev
+    fi
+    insmod "{{ native_kernel_root }}/work/titan2-gauge-dev/titan2-gauge-dev.ko"
+    echo titan2-sh366100 0x55 > "/sys/bus/i2c/devices/${adapter}/new_device"
+    sleep 1
+    systemctl restart titan2-native-upower.service
+    sleep 1
+    upower -i /org/freedesktop/UPower/devices/battery_battery
+  register: native_gauge_reload
+  changed_when: true
+  tags: [never, gauge]
+- name: Show refreshed UPower battery details
+  ansible.builtin.debug:
+    msg: "{{ native_gauge_reload.stdout_lines }}"
+  tags: [never, gauge]
+# Only on request (--tags lk-kms): rebuilds and swaps titan2-lk-kms.ko cleanly while
+# preserving /dev/dri/card0 ownership and restarting Lomiri afterwards.
+- name: Build titan2-lk-kms against the running kernel SDK
+  delegate_to: localhost
+  ansible.builtin.command:
+    argv:
+      - "{{ native_repo_root }}/ansible/bin/titan2-native-build"
+      - "{{ native_expected_release }}"
+      - titan2-lk-kms
+      - "{{ native_build_dir }}/titan2-lk-kms"
+      - "{{ native_repo_root }}/platform-driver/native-lk-display/Makefile"
+      - "{{ native_repo_root }}/platform-driver/native-lk-display/titan2-lk-kms.c"
+  changed_when: true
+  tags: [never, lk-kms]
+- name: Upload titan2-lk-kms module
+  ansible.builtin.copy:
+    src: "{{ native_build_dir }}/titan2-lk-kms/titan2-lk-kms.ko"
+    dest: "{{ native_kernel_root }}/work/titan2-lk-kms/titan2-lk-kms.ko"
+    mode: '0644'
+  tags: [never, lk-kms]
+- name: Hot-swap titan2-lk-kms and verify DSI0 hardware IRQ
+  ansible.builtin.raw: |
+    set -eu
+    was_lomiri=0
+    if systemctl -q is-active titan2-lomiri-session.service; then
+      was_lomiri=1
+      TITAN2_STOP_ONLY=1 /usr/local/libexec/titan2-native/start-lomiri
+    fi
+    systemctl stop titan2-native-screen-power.service 2>/dev/null || true
+    if [ -d /sys/module/titan2_lk_kms ]; then
+      rmmod titan2_lk_kms
+    fi
+    insmod "{{ native_kernel_root }}/work/titan2-lk-kms/titan2-lk-kms.ko"
+    test -c /dev/dri/card0
+    drv=$(basename "$(readlink -f /sys/class/drm/card0/device/driver)")
+    test "$drv" = "titan2-lk-kms"
+    if [ "$was_lomiri" = "1" ]; then
+      /usr/local/libexec/titan2-native/start-lomiri
+      sleep 2
+    else
+      systemctl start titan2-native-screen-power.service 2>/dev/null || true
+    fi
+    echo "CARD0_DRIVER=$drv"
+    echo "IRQ_STATS=$(cat /sys/class/backlight/titan2-front/irq_stats)"
+    echo "FRAMES=$(cat /sys/class/backlight/titan2-front/frames)"
+    grep titan2-dsi0 /proc/interrupts
+    dmesg | grep "titan2-lk-kms" | tail -n 6
+  register: native_lk_kms_reload
+  changed_when: true
+  tags: [never, lk-kms]
+- name: Show titan2-lk-kms DSI0 IRQ verification
+  ansible.builtin.debug:
+    msg: "{{ native_lk_kms_reload.stdout_lines }}"
+  tags: [never, lk-kms]
+- name: Let the daemon own its bus names and Lomiri call it
+  ansible.builtin.copy:
+    src: titan2-screen-power.conf
+    dest: /etc/dbus-1/system.d/titan2-screen-power.conf
+    mode: '0644'
+- name: Install the Weston configuration
+  ansible.builtin.copy:
+    src: weston.ini
+    dest: /etc/titan2-native/weston.ini
+    mode: '0644'
+- name: Install the units
+  ansible.builtin.copy:
+    src: "{{ item }}"
+    dest: /etc/systemd/system/{{ item }}
+    mode: '0644'
+  loop:
+    - titan2-native-bringup.service
+    - titan2-native-lomiri.service
+    - titan2-native-save-clock.service
+    - titan2-native-save-clock.timer
+    - titan2-native-upower.service
+    - titan2-native-screen-power.service
+- name: Install the terminal unit
+  ansible.builtin.template:
+    src: titan2-native-screen.service.j2
+    dest: /etc/systemd/system/titan2-native-screen.service
+    mode: '0644'
+# R89 and later boot titan2-native.target. Linking it now means the first boot of such a kernel
+# already starts these units. Older kernels ignore the link.
+- name: Remove the screen unit that is not selected from the boot targets
+  ansible.builtin.file:
+    path: /etc/systemd/system/{{ item.0 }}.wants/{{ item.1 }}
+    state: absent
+  loop: "{{ native_session_targets | product(['titan2-native-screen.service', 'titan2-native-lomiri.service']) | list }}"
+- name: Start the units with the boot targets
+  ansible.builtin.file:
+    src: /etc/systemd/system/{{ item.1 }}
+    dest: /etc/systemd/system/{{ item.0 }}.wants/{{ item.1 }}
+    state: link
+  loop: "{{ native_session_targets | product(native_session_boot_units) | list }}"
+- name: Reload systemd and udev
+  ansible.builtin.raw: systemctl daemon-reload; udevadm control --reload
+  changed_when: true

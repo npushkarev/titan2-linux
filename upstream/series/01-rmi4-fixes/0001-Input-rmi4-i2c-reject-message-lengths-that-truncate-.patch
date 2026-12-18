@@ -1,0 +1,64 @@
+From 780a268f4bb3987d437d310eda49b77ed4200cad Mon Sep 17 00:00:00 2001
+From: Nikita Pushkarev <nikita79194106849@gmail.com>
+Date: Fri, 18 Dec 2026 09:56:37 +0300
+Subject: [PATCH 1/4] Input: rmi4 - i2c: reject message lengths that truncate
+ u16 i2c_msg.len
+
+rmi_i2c_write_block() and rmi_i2c_read_block() accept a size_t transfer
+length and pass it to i2c_master_send() or struct i2c_msg.len, both of
+which store lengths in a u16 (and write_block prepends a 1-byte register
+address offset).
+
+If a caller passes a length exceeding U16_MAX - 1 for writes or U16_MAX
+for reads, the transfer length is silently truncated before bus I/O.
+Reject oversized lengths up front with -EMSGSIZE before taking the page
+lock or touching the bus.
+
+Fixes: fdf51604f104 ("Input: synaptics-rmi4 - add I2C transport driver")
+Signed-off-by: Nikita Pushkarev <nikita79194106849@gmail.com>
+---
+ drivers/input/rmi4/rmi_i2c.c | 12 +++++++++++-
+ 1 file changed, 11 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/input/rmi4/rmi_i2c.c b/drivers/input/rmi4/rmi_i2c.c
+index e11d0ac..4c95ed4 100644
+--- a/drivers/input/rmi4/rmi_i2c.c
++++ b/drivers/input/rmi4/rmi_i2c.c
+@@ -5,6 +5,7 @@
+  */
+ 
+ #include <linux/i2c.h>
++#include <linux/limits.h>
+ #include <linux/rmi.h>
+ #include <linux/of.h>
+ #include <linux/delay.h>
+@@ -82,9 +83,14 @@ static int rmi_i2c_write_block(struct rmi_transport_dev *xport, u16 addr,
+ 	struct rmi_i2c_xport *rmi_i2c =
+ 		container_of(xport, struct rmi_i2c_xport, xport);
+ 	struct i2c_client *client = rmi_i2c->client;
+-	size_t tx_size = len + 1;
++	size_t tx_size;
+ 	int retval;
+ 
++	/* The register offset consumes one byte of the u16 I2C message. */
++	if (len > U16_MAX - 1)
++		return -EMSGSIZE;
++	tx_size = len + 1;
++
+ 	mutex_lock(&rmi_i2c->page_mutex);
+ 
+ 	if (!rmi_i2c->tx_buf || rmi_i2c->tx_buf_size < tx_size) {
+@@ -147,6 +153,10 @@ static int rmi_i2c_read_block(struct rmi_transport_dev *xport, u16 addr,
+ 		},
+ 	};
+ 
++	/* Reject truncation to struct i2c_msg.len before page or bus I/O. */
++	if (len > U16_MAX)
++		return -EMSGSIZE;
++
+ 	mutex_lock(&rmi_i2c->page_mutex);
+ 
+ 	if (RMI_I2C_PAGE(addr) != rmi_i2c->page) {
+-- 
+2.53.0
+

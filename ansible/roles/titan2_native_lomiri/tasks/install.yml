@@ -1,0 +1,233 @@
+---
+- name: Create the program directory
+  ansible.builtin.file:
+    path: /usr/local/libexec/titan2-native
+    state: directory
+    mode: '0755'
+- name: Install the session programs
+  ansible.builtin.copy:
+    src: "{{ item }}"
+    dest: /usr/local/libexec/titan2-native/{{ item }}
+    mode: '0755'
+  loop: [lomiri-session, start-lomiri]
+  tags: [pwm]
+- name: Create the keyboard layout directory
+  ansible.builtin.file:
+    path: /etc/xkb/symbols
+    state: directory
+    mode: '0755'
+  tags: [keys]
+- name: Install the keyboard layout
+  ansible.builtin.copy:
+    src: "{{ playbook_dir }}/../../platform-driver/native-keyboard-dev/keyboard/xkb-symbols-titan2"
+    dest: /etc/xkb/symbols/titan2
+    mode: '0644'
+  tags: [keys]
+- name: Create the tool output directory on the build host
+  delegate_to: localhost
+  ansible.builtin.file:
+    path: "{{ native_tools_dir }}"
+    state: directory
+    mode: '0755'
+- name: Build the half-size library on the build host
+  delegate_to: localhost
+  ansible.builtin.command:
+    argv:
+      - docker
+      - run
+      - --rm
+      - --network=none
+      - -v
+      - "{{ role_path }}/files:/src:ro"
+      - -v
+      - "{{ native_tools_dir }}:/out"
+      - "{{ native_builder_image }}"
+      - aarch64-linux-gnu-gcc
+      - -shared
+      - -fPIC
+      - -O2
+      - -Wall
+      - -Werror
+      - -o
+      - /out/titan2-half-size.so
+      - /src/titan2-half-size.c
+  changed_when: true
+- name: Show the battery percentage in the panel
+  ansible.builtin.copy:
+    src: 99-titan2.gschema.override
+    dest: /usr/share/glib-2.0/schemas/99-titan2.gschema.override
+    mode: '0644'
+  register: native_lomiri_schema
+- name: Compile the settings schemas
+  when: native_lomiri_schema.changed
+  ansible.builtin.command:
+    argv: [glib-compile-schemas, /usr/share/glib-2.0/schemas]
+  changed_when: true
+- name: Set the time zone
+  ansible.builtin.file:
+    src: /usr/share/zoneinfo/{{ native_timezone }}
+    dest: /etc/localtime
+    state: link
+    force: true
+- name: Record the time zone
+  ansible.builtin.copy:
+    content: "{{ native_timezone }}\n"
+    dest: /etc/timezone
+    mode: '0644'
+- name: Let the session account use sudo with its password
+  ansible.builtin.copy:
+    content: "t2-lomiri ALL=(ALL:ALL) ALL\n"
+    dest: /etc/sudoers.d/titan2-session
+    owner: root
+    group: root
+    mode: '0440'
+    validate: visudo -cf %s
+- name: Let start-lomiri choose how to draw, not the files of the headless test
+  ansible.builtin.lineinfile:
+    path: "{{ item.path }}"
+    regexp: "{{ item.regexp }}"
+    state: absent
+  loop:
+    - path: /home/t2-lomiri/.config/environment.d/titan2-lomiri-r81.conf
+      regexp: ^LIBGL_ALWAYS_SOFTWARE=
+    - path: /home/t2-lomiri/.config/environment.d/titan2-lomiri-r81.conf
+      regexp: ^GALLIUM_DRIVER=
+    - path: /home/t2-lomiri/.config/systemd/user/lomiri.service.d/titan2-lomiri-r81.conf
+      regexp: ^Environment=LIBGL_ALWAYS_SOFTWARE=
+    - path: /home/t2-lomiri/.config/systemd/user/lomiri.service.d/titan2-lomiri-r81.conf
+      regexp: ^Environment=GALLIUM_DRIVER=
+  loop_control:
+    label: "{{ item.regexp }}"
+- name: Create the device entry directory
+  ansible.builtin.file:
+    path: /home/t2-lomiri/.local/share/titan2-deviceinfo/devices
+    state: directory
+    owner: t2-lomiri
+    group: t2-lomiri
+    mode: '0755'
+- name: Install the device entry
+  ansible.builtin.copy:
+    src: Titan_2.yaml
+    dest: /home/t2-lomiri/.local/share/titan2-deviceinfo/devices/Titan_2.yaml
+    owner: t2-lomiri
+    group: t2-lomiri
+    mode: '0644'
+- name: Create the shell directory
+  ansible.builtin.file:
+    path: /home/t2-lomiri/.local/share/titan2-shell
+    state: directory
+    owner: t2-lomiri
+    group: t2-lomiri
+    mode: '0755'
+- name: Remove the files of finished trials
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: absent
+  loop:
+    - /home/t2-lomiri/.config/systemd/user/lomiri.service.d/zz-timing.conf
+    - /home/t2-lomiri/.config/weston-half.ini
+    - /home/t2-lomiri/.local/lib/titan2-half-size.so
+    - /home/t2-lomiri/.config/systemd/user/titan2-lomiri-r81-weston.service.d/zz-half.conf
+    - /home/t2-lomiri/.config/systemd/user/lomiri.service.d/zz-half.conf
+- name: Install the half-size library
+  ansible.builtin.copy:
+    src: "{{ native_tools_dir }}/titan2-half-size.so"
+    dest: /home/t2-lomiri/.local/share/titan2-shell/titan2-half-size.so
+    owner: t2-lomiri
+    group: t2-lomiri
+    mode: '0755'
+- name: Install the shell's base file
+  ansible.builtin.copy:
+    src: TitanShell.qml
+    dest: /home/t2-lomiri/.local/share/titan2-shell/TitanShell.qml
+    owner: t2-lomiri
+    group: t2-lomiri
+    mode: '0644'
+# The keyboard's Back key sends Esc, as the terminal and its programs need, and the toolkit's back
+# actions take no key. The packaged files are changed in place, so an update of the package undoes this
+# until the next run. Esc is taken only when there is a page to go back to, so the terminal keeps it.
+- name: Let the Back key go back in every app
+  ansible.builtin.replace:
+    path: /usr/lib/aarch64-linux-gnu/qt5/qml/Lomiri/Components/1.3/{{ item.file }}
+    regexp: '^( *)objectName: "{{ item.marker }}"\n(?! *shortcut:)'
+    replace: '\1objectName: "{{ item.marker }}"\n\1shortcut: "Esc"\n\1enabled: {{ item.enabled }}\n'
+  loop:
+    - { file: PageStack.qml, marker: pagestack_back_action, enabled: 'pageStack.depth > 1 && pageStack.visible' }
+    - { file: AdaptivePageLayout.qml, marker: apl_back_action, enabled: visible }
+  loop_control:
+    label: "{{ item.file }}"
+  tags: [back-key]
+- name: Fail if the package has changed and the Back key lines did not go in
+  ansible.builtin.raw: >-
+    grep -q 'shortcut: "Esc"' /usr/lib/aarch64-linux-gnu/qt5/qml/Lomiri/Components/1.3/PageStack.qml &&
+    grep -q 'shortcut: "Esc"' /usr/lib/aarch64-linux-gnu/qt5/qml/Lomiri/Components/1.3/AdaptivePageLayout.qml
+  changed_when: false
+  tags: [back-key]
+# With no page to go back to, Back leaves the app, as it does at the bottom of an Android app's stack. MainView
+# takes the Esc that nothing inside the app took: the page stacks' shortcuts above come first, and the terminal
+# takes Esc itself. An open popup or dialog closes first. MainView holds the focus that no other item asked for,
+# so the Esc reaches it.
+- name: Let the Back key leave an app that has no page to go back to
+  ansible.builtin.replace:
+    path: /usr/lib/aarch64-linux-gnu/qt5/qml/Lomiri/Components/1.3/MainView.qml
+    regexp: '^(Toolkit\.MainViewBase \{\n    id: mainView\n)(?!    // titan2-back-leaves)'
+    replace: |-
+      \1    // titan2-back-leaves: Esc that nothing in the app took
+          focus: true
+          Keys.onEscapePressed: {
+              var top = QuickUtils.rootItem(mainView) || mainView;
+              for (var i = top.children.length - 1; i >= 0; i--) {
+                  var popup = top.children[i];
+                  if (popup && popup.visible && typeof popup.__closeIfHidden === "function") {
+                      popup.hide();
+                      return;
+                  }
+              }
+              var w = Window.window;
+              if (w)
+                  w.close();
+              else
+                  Qt.quit();
+          }
+  tags: [back-key]
+- name: Fail if the package has changed and the leaving lines did not go in
+  ansible.builtin.raw: grep -q 'titan2-back-leaves' /usr/lib/aarch64-linux-gnu/qt5/qml/Lomiri/Components/1.3/MainView.qml
+  changed_when: false
+  tags: [back-key]
+# The volume keys move the sound indicator one step a press, which it makes 2%: fifty presses from full to
+# silent. Three steps make 6%, about the fifteen steps of stock Android. Lomiri reads this when it starts.
+- name: Let a volume key press move the volume 6%
+  ansible.builtin.replace:
+    path: /usr/share/lomiri/Components/VolumeControl.qml
+    regexp: '^(    readonly property int {{ item.name }}: ){{ item.from }}$'
+    replace: '\g<1>{{ item.to }}'
+  loop:
+    - { name: stepUp, from: '1', to: '3' }
+    - { name: stepDown, from: '-1', to: '-3' }
+  loop_control:
+    label: "{{ item.name }}"
+  tags: [keys]
+- name: Fail if the package has changed and the volume step did not go in
+  ansible.builtin.raw: >-
+    grep -q 'readonly property int stepUp: 3$' /usr/share/lomiri/Components/VolumeControl.qml &&
+    grep -q 'readonly property int stepDown: -3$' /usr/share/lomiri/Components/VolumeControl.qml
+  changed_when: false
+  tags: [keys]
+# Lomiri sets the keymap from the account's InputSources, falling back to "us", which also overrides
+# MIR_SERVER_KEYMAP. One source, "titan2,titan2+,ru", gives English and Russian as two groups of one keymap,
+# switched by Fn+Space inside XKB. Two sources would make Lomiri swap whole keymaps, which this Mir does not
+# send to running apps. AccountsService tells Lomiri at once; apps get the keymap when they start.
+- name: Read the session account's keyboard layouts
+  ansible.builtin.command:
+    argv: [busctl, --system, get-property, org.freedesktop.Accounts, /org/freedesktop/Accounts/User5010,
+           org.freedesktop.Accounts.User, InputSources]
+  register: native_lomiri_input_sources
+  changed_when: false
+  tags: [keys]
+- name: Give the session account the Titan 2 English and Russian layouts
+  when: native_lomiri_input_sources.stdout.strip() != 'aa{ss} 1 1 "xkb" "titan2,titan2+,ru"'
+  ansible.builtin.command:
+    argv: [busctl, --system, call, org.freedesktop.Accounts, /org/freedesktop/Accounts/User5010,
+           org.freedesktop.Accounts.User, SetInputSources, 'aa{ss}', '1', '1', xkb, 'titan2,titan2+,ru']
+  changed_when: true
+  tags: [keys]

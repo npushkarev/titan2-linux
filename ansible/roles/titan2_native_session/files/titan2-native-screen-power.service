@@ -1,0 +1,16 @@
+[Unit]
+Description=Screen power for Lomiri, in place of repowerd
+DefaultDependencies=no
+Conflicts=shutdown.target
+Before=shutdown.target
+After=titan2-native-bringup.service titan2-native-pwm.service dbus.service
+Wants=titan2-native-pwm.service
+
+[Service]
+Type=dbus
+BusName=com.canonical.Unity.Screen
+ExecStart=/usr/local/libexec/titan2-native/screen-powerd --key-proven
+# However it stops, the screen comes back and input is let go.
+ExecStopPost=/usr/local/libexec/titan2-native/screen-on
+Restart=on-failure
+RestartSec=1

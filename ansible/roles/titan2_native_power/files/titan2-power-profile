@@ -1,0 +1,26 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+# The power profile of the phone: how fast titan2-thermald lets the big cores run.
+# Run as root; the session user reaches it through one sudoers line. Only three words are accepted.
+set -eu
+ENV=/etc/titan2-native/thermald.env
+profile() { sed -n 's/^TITAN2_PROFILE=//p' "$ENV" 2>/dev/null | head -n 1; }
+case "${1:-}" in
+get)
+    p=$(profile); echo "${p:-performance}" ;;
+set)
+    case "${2:-}" in
+    eco) khz=1400000 ;;
+    balanced) khz=2000000 ;;
+    performance) khz=2500000 ;;
+    *) echo "refused: profile must be eco, balanced or performance" >&2; exit 2 ;;
+    esac
+    umask 022
+    printf 'TITAN2_PROFILE=%s\nTITAN2_A78_MAX=%s\n' "$2" "$khz" > "$ENV.new"
+    mv "$ENV.new" "$ENV"
+    systemctl restart titan2-thermald.service
+    systemctl is-active --quiet titan2-thermald.service || { echo "thermald did not start" >&2; exit 1; }
+    echo "$2" ;;
+*)
+    echo "usage: titan2-power-profile get | set eco|balanced|performance" >&2; exit 2 ;;
+esac

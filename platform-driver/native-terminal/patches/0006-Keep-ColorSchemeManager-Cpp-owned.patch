@@ -1,0 +1,24 @@
+Description: Keep the static ColorSchemeManager alive across QML engines
+ QQmlEngine otherwise deletes the Q_GLOBAL_STATIC instance. Its static
+ destructor then frees the same schemes again during process shutdown.
+Origin: vendor
+Forwarded: no
+---
+diff --git a/src/qmltermwidget_plugin.cpp b/src/qmltermwidget_plugin.cpp
+index e9e8b4f..27e7f75 100644
+--- a/src/qmltermwidget_plugin.cpp
++++ b/src/qmltermwidget_plugin.cpp
+@@ -12,10 +12,11 @@ using namespace Konsole;
+ 
+ static QObject *colorschememanager_provider(QQmlEngine *engine, QJSEngine *scriptEngine)
+ {
+-    Q_UNUSED(engine)
+     Q_UNUSED(scriptEngine)
+ 
+-    return ColorSchemeManager::instance();
++    QObject *manager = ColorSchemeManager::instance();
++    QQmlEngine::setObjectOwnership(manager, QQmlEngine::CppOwnership);
++    return manager;
+ }
+ 
+ void QmltermwidgetPlugin::registerTypes(const char *uri)

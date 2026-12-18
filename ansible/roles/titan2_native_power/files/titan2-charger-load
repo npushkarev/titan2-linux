@@ -1,0 +1,20 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Load and bind the MT6375 kernel charger driver on I2C5 (11280000.i2c @ 0x34).
+set -eu
+
+rel=$(uname -r)
+ko="/var/lib/titan2-native-dev/${rel}/work/titan2-mt6375-charger-dev/titan2-mt6375-charger-dev.ko"
+[ -f "$ko" ] || exit 0
+
+adapter_path=$(ls -d /sys/bus/platform/devices/11280000.i2c/i2c-* 2>/dev/null | head -n 1 || true)
+[ -n "$adapter_path" ] || exit 0
+adapter=$(basename "$adapter_path")
+bus_num=${adapter#i2c-}
+
+if [ ! -d /sys/module/titan2_mt6375_charger_dev ]; then
+	insmod "$ko"
+fi
+if [ ! -e "/sys/bus/i2c/devices/${bus_num}-0034" ]; then
+	echo titan2-mt6375-chg 0x34 > "/sys/bus/i2c/devices/${adapter}/new_device"
+fi

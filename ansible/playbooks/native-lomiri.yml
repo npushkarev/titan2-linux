@@ -1,0 +1,14 @@
+---
+# Start Lomiri on the screen of the running native boot, in place of any other compositor.
+# It lasts until reboot. native-session.yml or the same modules by hand must have provided
+# /dev/dri/card0 first.
+- name: Start Lomiri on the Titan 2 screen
+  hosts: native_ram
+  gather_facts: false
+  become: false
+  any_errors_fatal: true
+  vars:
+    ansible_ssh_retries: 0
+    ansible_ssh_use_tty: false
+  roles:
+    - titan2_native_lomiri

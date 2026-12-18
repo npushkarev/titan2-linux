@@ -1,0 +1,3 @@
+# SPDX-License-Identifier: GPL-2.0-only
+obj-m += titan2-scp-sensors-dev.o
+titan2-scp-sensors-dev-y := titan2-scp-sensors.o titan2-scp-proto.o

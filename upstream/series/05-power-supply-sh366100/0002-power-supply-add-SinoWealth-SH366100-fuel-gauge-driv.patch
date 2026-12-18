@@ -1,0 +1,399 @@
+From 4386e7c6fb9bcfb8425ecbcdc54c554d27ea9c18 Mon Sep 17 00:00:00 2001
+From: Nikita Pushkarev <nikita79194106849@gmail.com>
+Date: Fri, 18 Dec 2026 09:56:41 +0300
+Subject: [PATCH 2/2] power: supply: add SinoWealth SH366100 fuel gauge driver
+
+Add a read-only power_supply driver for the SinoWealth SH366100 I2C
+battery fuel gauge IC.
+
+The driver reads standard SMBus word registers (temperature in 0.1 K,
+voltage in mV, signed current in mA, remaining/full/design charge in
+mAh, state of charge in percent, and cycle count), caches readings for
+2 seconds to reduce bus traffic, and invalidates cached values on
+resume.
+
+Tested on Unihertz Titan 2 (MT6878) hardware with UPower reporting full
+battery telemetry (voltage, current, temperature, SOC, charge_now,
+charge_full, charge_full_design, and cycle_count).
+
+Signed-off-by: Nikita Pushkarev <nikita79194106849@gmail.com>
+---
+ MAINTAINERS                             |   1 +
+ drivers/power/supply/Kconfig            |  10 +
+ drivers/power/supply/Makefile           |   1 +
+ drivers/power/supply/sh366100_battery.c | 318 ++++++++++++++++++++++++
+ 4 files changed, 330 insertions(+)
+ create mode 100644 drivers/power/supply/sh366100_battery.c
+
+diff --git a/MAINTAINERS b/MAINTAINERS
+index 45d83ee..3aac093 100644
+--- a/MAINTAINERS
++++ b/MAINTAINERS
+@@ -24833,6 +24833,7 @@ M:	Nikita Pushkarev <nikita79194106849@gmail.com>
+ L:	linux-pm@vger.kernel.org
+ S:	Maintained
+ F:	Documentation/devicetree/bindings/power/supply/sinowealth,sh366100.yaml
++F:	drivers/power/supply/sh366100_battery.c
+ 
+ SIOX
+ M:	Thorsten Scherer <t.scherer@eckelmann.de>
+diff --git a/drivers/power/supply/Kconfig b/drivers/power/supply/Kconfig
+index f0ede1c..7d889ab 100644
+--- a/drivers/power/supply/Kconfig
++++ b/drivers/power/supply/Kconfig
+@@ -290,6 +290,16 @@ config BATTERY_SBS
+ 	  Say Y to include support for SBS battery driver for SBS-compliant
+ 	  gas gauges.
+ 
++config BATTERY_SH366100
++	tristate "SinoWealth SH366100 fuel gauge driver"
++	depends on I2C
++	help
++	  Say Y here to enable support for the SinoWealth SH366100 I2C
++	  battery fuel gauge IC.
++
++	  This driver can also be built as a module. If so, the module will
++	  be called sh366100_battery.
++
+ config CHARGER_SBS
+ 	tristate "SBS Compliant charger"
+ 	depends on I2C
+diff --git a/drivers/power/supply/Makefile b/drivers/power/supply/Makefile
+index 31fe4a1..eeeb3c3 100644
+--- a/drivers/power/supply/Makefile
++++ b/drivers/power/supply/Makefile
+@@ -47,6 +47,7 @@ obj-$(CONFIG_BATTERY_INTEL_DC_TI) += intel_dc_ti_battery.o
+ obj-$(CONFIG_BATTERY_IPAQ_MICRO) += ipaq_micro_battery.o
+ obj-$(CONFIG_BATTERY_WM97XX)	+= wm97xx_battery.o
+ obj-$(CONFIG_BATTERY_SBS)	+= sbs-battery.o
++obj-$(CONFIG_BATTERY_SH366100)	+= sh366100_battery.o
+ obj-$(CONFIG_CHARGER_SBS)	+= sbs-charger.o
+ obj-$(CONFIG_MANAGER_SBS)	+= sbs-manager.o
+ obj-$(CONFIG_BATTERY_BQ27XXX)	+= bq27xxx_battery.o
+diff --git a/drivers/power/supply/sh366100_battery.c b/drivers/power/supply/sh366100_battery.c
+new file mode 100644
+index 0000000..23f2f5a
+--- /dev/null
++++ b/drivers/power/supply/sh366100_battery.c
+@@ -0,0 +1,318 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * SinoWealth SH366100 I2C battery fuel gauge driver.
++ *
++ * Read-only SMBus word telemetry driver exposing standard power_supply
++ * properties (voltage, current, temperature, capacity, charge counters,
++ * cycle count, and inferred charging status).
++ */
++
++#include <linux/err.h>
++#include <linux/i2c.h>
++#include <linux/ktime.h>
++#include <linux/mod_devicetable.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/pm.h>
++#include <linux/power_supply.h>
++#include <linux/slab.h>
++
++#define SH366100_REG_TEMP			0x06
++#define SH366100_REG_VOLTAGE			0x08
++#define SH366100_REG_CURRENT			0x0c
++#define SH366100_REG_REMAINING_CAPACITY		0x10
++#define SH366100_REG_FULL_CHARGE_CAPACITY	0x12
++#define SH366100_REG_CYCLE_COUNT		0x2a
++#define SH366100_REG_SOC			0x2c
++#define SH366100_REG_DESIGN_CAPACITY		0x3c
++
++#define SH366100_CACHE_MS			2000ULL
++#define SH366100_IDLE_CURRENT_UA		20000
++#define SH366100_KELVIN_OFFSET_DECI_C		2731
++
++enum sh366100_metric {
++	SH366100_METRIC_VOLTAGE,
++	SH366100_METRIC_CURRENT,
++	SH366100_METRIC_TEMP,
++	SH366100_METRIC_SOC,
++	SH366100_METRIC_CHARGE_NOW,
++	SH366100_METRIC_CHARGE_FULL,
++	SH366100_METRIC_CHARGE_FULL_DESIGN,
++	SH366100_METRIC_CYCLE_COUNT,
++	SH366100_METRIC_COUNT,
++};
++
++static const u8 sh366100_cmds[SH366100_METRIC_COUNT] = {
++	[SH366100_METRIC_VOLTAGE]		= SH366100_REG_VOLTAGE,
++	[SH366100_METRIC_CURRENT]		= SH366100_REG_CURRENT,
++	[SH366100_METRIC_TEMP]			= SH366100_REG_TEMP,
++	[SH366100_METRIC_SOC]			= SH366100_REG_SOC,
++	[SH366100_METRIC_CHARGE_NOW]		= SH366100_REG_REMAINING_CAPACITY,
++	[SH366100_METRIC_CHARGE_FULL]		= SH366100_REG_FULL_CHARGE_CAPACITY,
++	[SH366100_METRIC_CHARGE_FULL_DESIGN]	= SH366100_REG_DESIGN_CAPACITY,
++	[SH366100_METRIC_CYCLE_COUNT]		= SH366100_REG_CYCLE_COUNT,
++};
++
++struct sh366100_sample {
++	u64 at_ms;
++	int value;
++	bool valid;
++};
++
++struct sh366100_data {
++	struct i2c_client *client;
++	struct mutex lock; /* protects I2C reads and sample cache */
++	struct sh366100_sample cache[SH366100_METRIC_COUNT];
++};
++
++static void sh366100_invalidate_cache(struct sh366100_data *data)
++{
++	unsigned int i;
++
++	for (i = 0; i < SH366100_METRIC_COUNT; i++)
++		data->cache[i].valid = false;
++}
++
++static int sh366100_decode(enum sh366100_metric metric, int raw, int *val)
++{
++	if (raw < 0)
++		return raw;
++	if (raw > 0xffff)
++		return -EPROTO;
++
++	switch (metric) {
++	case SH366100_METRIC_VOLTAGE:
++		*val = raw * 1000;
++		return 0;
++	case SH366100_METRIC_CURRENT:
++		*val = (int)(s16)raw * 1000;
++		return 0;
++	case SH366100_METRIC_TEMP:
++		if (raw >= 0x8000)
++			return -ERANGE;
++		*val = raw - SH366100_KELVIN_OFFSET_DECI_C;
++		return 0;
++	case SH366100_METRIC_SOC:
++		if (raw > 100)
++			return -ERANGE;
++		*val = raw;
++		return 0;
++	case SH366100_METRIC_CHARGE_NOW:
++	case SH366100_METRIC_CHARGE_FULL:
++	case SH366100_METRIC_CHARGE_FULL_DESIGN:
++		*val = raw * 1000;
++		return 0;
++	case SH366100_METRIC_CYCLE_COUNT:
++		*val = raw;
++		return 0;
++	default:
++		return -EINVAL;
++	}
++}
++
++static int sh366100_read_metric(struct sh366100_data *data,
++				enum sh366100_metric metric, int *val)
++{
++	struct sh366100_sample *sample = &data->cache[metric];
++	u64 now_ms = ktime_to_ms(ktime_get_boottime());
++	int raw, decoded, ret;
++
++	if (sample->valid && now_ms >= sample->at_ms &&
++	    now_ms - sample->at_ms < SH366100_CACHE_MS) {
++		*val = sample->value;
++		return 0;
++	}
++
++	sample->valid = false;
++	raw = i2c_smbus_read_word_data(data->client, sh366100_cmds[metric]);
++	ret = sh366100_decode(metric, raw, &decoded);
++	if (ret)
++		return ret;
++
++	sample->at_ms = now_ms;
++	sample->value = decoded;
++	sample->valid = true;
++	*val = decoded;
++	return 0;
++}
++
++static int sh366100_get_status(struct sh366100_data *data, int *status)
++{
++	int curr_ua, soc, ret;
++
++	ret = sh366100_read_metric(data, SH366100_METRIC_CURRENT, &curr_ua);
++	if (ret)
++		return ret;
++
++	if (curr_ua > SH366100_IDLE_CURRENT_UA) {
++		*status = POWER_SUPPLY_STATUS_CHARGING;
++		return 0;
++	}
++	if (curr_ua < -SH366100_IDLE_CURRENT_UA) {
++		*status = POWER_SUPPLY_STATUS_DISCHARGING;
++		return 0;
++	}
++
++	ret = sh366100_read_metric(data, SH366100_METRIC_SOC, &soc);
++	if (!ret && soc >= 100)
++		*status = POWER_SUPPLY_STATUS_FULL;
++	else
++		*status = POWER_SUPPLY_STATUS_NOT_CHARGING;
++
++	return 0;
++}
++
++static int sh366100_get_property(struct power_supply *psy,
++				 enum power_supply_property psp,
++				 union power_supply_propval *val)
++{
++	struct sh366100_data *data = power_supply_get_drvdata(psy);
++	enum sh366100_metric metric;
++	int ret;
++
++	switch (psp) {
++	case POWER_SUPPLY_PROP_PRESENT:
++		val->intval = 1;
++		return 0;
++	case POWER_SUPPLY_PROP_TECHNOLOGY:
++		val->intval = POWER_SUPPLY_TECHNOLOGY_LION;
++		return 0;
++	case POWER_SUPPLY_PROP_STATUS:
++		mutex_lock(&data->lock);
++		ret = sh366100_get_status(data, &val->intval);
++		mutex_unlock(&data->lock);
++		return ret;
++	case POWER_SUPPLY_PROP_VOLTAGE_NOW:
++		metric = SH366100_METRIC_VOLTAGE;
++		break;
++	case POWER_SUPPLY_PROP_CURRENT_NOW:
++		metric = SH366100_METRIC_CURRENT;
++		break;
++	case POWER_SUPPLY_PROP_TEMP:
++		metric = SH366100_METRIC_TEMP;
++		break;
++	case POWER_SUPPLY_PROP_CAPACITY:
++		metric = SH366100_METRIC_SOC;
++		break;
++	case POWER_SUPPLY_PROP_CHARGE_NOW:
++		metric = SH366100_METRIC_CHARGE_NOW;
++		break;
++	case POWER_SUPPLY_PROP_CHARGE_FULL:
++		metric = SH366100_METRIC_CHARGE_FULL;
++		break;
++	case POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN:
++		metric = SH366100_METRIC_CHARGE_FULL_DESIGN;
++		break;
++	case POWER_SUPPLY_PROP_CYCLE_COUNT:
++		metric = SH366100_METRIC_CYCLE_COUNT;
++		break;
++	default:
++		return -EINVAL;
++	}
++
++	mutex_lock(&data->lock);
++	ret = sh366100_read_metric(data, metric, &val->intval);
++	mutex_unlock(&data->lock);
++	return ret;
++}
++
++static const enum power_supply_property sh366100_properties[] = {
++	POWER_SUPPLY_PROP_PRESENT,
++	POWER_SUPPLY_PROP_TECHNOLOGY,
++	POWER_SUPPLY_PROP_STATUS,
++	POWER_SUPPLY_PROP_VOLTAGE_NOW,
++	POWER_SUPPLY_PROP_CURRENT_NOW,
++	POWER_SUPPLY_PROP_TEMP,
++	POWER_SUPPLY_PROP_CAPACITY,
++	POWER_SUPPLY_PROP_CHARGE_NOW,
++	POWER_SUPPLY_PROP_CHARGE_FULL,
++	POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN,
++	POWER_SUPPLY_PROP_CYCLE_COUNT,
++};
++
++static const struct power_supply_desc sh366100_desc = {
++	.name		= "sh366100-battery",
++	.type		= POWER_SUPPLY_TYPE_BATTERY,
++	.properties	= sh366100_properties,
++	.num_properties	= ARRAY_SIZE(sh366100_properties),
++	.get_property	= sh366100_get_property,
++};
++
++static int sh366100_probe(struct i2c_client *client)
++{
++	struct power_supply_config psy_cfg = {};
++	struct device *dev = &client->dev;
++	struct sh366100_data *data;
++	struct power_supply *psy;
++	int voltage, ret;
++
++	if (!i2c_check_functionality(client->adapter,
++				     I2C_FUNC_SMBUS_READ_WORD_DATA))
++		return -EOPNOTSUPP;
++
++	data = devm_kzalloc(dev, sizeof(*data), GFP_KERNEL);
++	if (!data)
++		return -ENOMEM;
++
++	data->client = client;
++	ret = devm_mutex_init(dev, &data->lock);
++	if (ret)
++		return ret;
++
++	i2c_set_clientdata(client, data);
++
++	/* Verify live gauge communication before exposing a battery device. */
++	mutex_lock(&data->lock);
++	ret = sh366100_read_metric(data, SH366100_METRIC_VOLTAGE, &voltage);
++	mutex_unlock(&data->lock);
++	if (ret)
++		return dev_err_probe(dev, ret, "failed to read battery voltage\n");
++
++	psy_cfg.drv_data = data;
++	psy_cfg.fwnode = dev_fwnode(dev);
++
++	psy = devm_power_supply_register(dev, &sh366100_desc, &psy_cfg);
++	if (IS_ERR(psy))
++		return dev_err_probe(dev, PTR_ERR(psy),
++				     "failed to register power supply\n");
++
++	return 0;
++}
++
++static int sh366100_resume(struct device *dev)
++{
++	struct sh366100_data *data = dev_get_drvdata(dev);
++
++	mutex_lock(&data->lock);
++	sh366100_invalidate_cache(data);
++	mutex_unlock(&data->lock);
++	return 0;
++}
++
++static DEFINE_SIMPLE_DEV_PM_OPS(sh366100_pm_ops, NULL, sh366100_resume);
++
++static const struct i2c_device_id sh366100_id[] = {
++	{ "sh366100" },
++	{}
++};
++MODULE_DEVICE_TABLE(i2c, sh366100_id);
++
++static const struct of_device_id sh366100_of_match[] = {
++	{ .compatible = "sinowealth,sh366100" },
++	{}
++};
++MODULE_DEVICE_TABLE(of, sh366100_of_match);
++
++static struct i2c_driver sh366100_driver = {
++	.driver = {
++		.name		= "sh366100-battery",
++		.of_match_table	= sh366100_of_match,
++		.pm		= pm_sleep_ptr(&sh366100_pm_ops),
++	},
++	.probe		= sh366100_probe,
++	.id_table	= sh366100_id,
++};
++module_i2c_driver(sh366100_driver);
++
++MODULE_DESCRIPTION("SinoWealth SH366100 I2C battery fuel gauge driver");
++MODULE_LICENSE("GPL");
+-- 
+2.53.0
+

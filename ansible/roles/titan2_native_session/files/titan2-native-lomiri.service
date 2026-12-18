@@ -1,0 +1,13 @@
+[Unit]
+DefaultDependencies=no
+Conflicts=shutdown.target
+Before=shutdown.target
+Description=Lomiri on the Titan 2 screen
+After=titan2-native-bringup.service
+Requires=titan2-native-bringup.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/libexec/titan2-native/start-lomiri
+ExecStop=/usr/bin/systemctl stop titan2-lomiri-session.service

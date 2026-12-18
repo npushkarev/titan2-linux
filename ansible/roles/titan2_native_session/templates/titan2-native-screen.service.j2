@@ -1,0 +1,19 @@
+[Unit]
+DefaultDependencies=no
+Conflicts=shutdown.target
+Before=shutdown.target
+Description=Weston with a terminal on the Titan 2 screen
+After=titan2-native-bringup.service
+Requires=titan2-native-bringup.service
+
+[Service]
+User={{ native_session_terminal_user }}
+ExecStartPre=+/usr/bin/sh -c 'chown {{ native_session_terminal_user }} /dev/dri/card0 /dev/input/event*'
+Environment=XDG_RUNTIME_DIR=/run/titan2-weston
+Environment=LIBSEAT_BACKEND=noop
+Environment=WESTON_CONFIG_FILE=/etc/titan2-native/weston.ini
+RuntimeDirectory=titan2-weston
+RuntimeDirectoryMode=0700
+ExecStart=/usr/bin/weston --config=/etc/titan2-native/weston.ini --socket=wayland-0 --log=/run/titan2-weston/weston.log
+Restart=on-failure
+RestartSec=3

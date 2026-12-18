@@ -1,0 +1,496 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""Shows the modem to Lomiri. Lomiri's network indicator reads signal, operator and SIM state from oFono's
+bus interface, and oFono has no driver for this modem without Android underneath. This serves the part of
+that interface the indicator uses, from a short AT session every few seconds.
+
+IMEI, IMSI and ICCID are not read and not offered on the bus: Serial is a fixed name, and the identity
+properties stay absent, which the indicator accepts. It logs state changes only."""
+import fcntl
+import os
+import re
+import select
+import sys
+import time
+import xml.etree.ElementTree
+
+AT_PORT = '/dev/ttyC0'
+AT_LOCK = '/run/titan2-modem/at.lock'
+READY_STATE = '/sys/kernel/ccci/boot'
+RADIO_DONE = '/run/titan2-modem/radio-done'
+FRONT_PANEL_PATH = '/sys/class/backlight/titan2-front/panel'
+POLL_SECONDS = 10
+POLL_DARK_SECONDS = 60
+# Linked by titan2_native_connectivity when the real NetworkManager runs Wi-Fi from boot.
+REAL_NETWORKMANAGER_AT_BOOT = '/etc/systemd/system/titan2-native.target.wants/titan2-native-networkmanager.service'
+MODEM_PATH = '/titan2_0'
+CONTEXT_PATH = MODEM_PATH + '/context1'
+OFONO = 'org.ofono'
+MODEM, SIM, NETREG, CONNMAN, CONTEXT = (OFONO + x for x in (
+    '.Modem', '.SimManager', '.NetworkRegistration', '.ConnectionManager', '.ConnectionContext'))
+STATUS_COMMANDS = ('AT+CPIN?', 'AT+CREG?', 'AT+CEREG?', 'AT+COPS?', 'AT+CSQ', 'AT+CGATT?', 'AT+ECSQ')
+FINAL = re.compile(rb'^(OK|ERROR|\+CM[ES] ERROR.*)$')
+REGISTRATION = {0: 'unregistered', 1: 'registered', 2: 'searching', 3: 'denied', 4: 'unknown', 5: 'roaming'}
+PREFERENCE = ('registered', 'roaming', 'searching', 'denied', 'unregistered', 'unknown')
+PROVIDERS = '/usr/share/mobile-broadband-provider-info/serviceproviders.xml'
+KNOWN_OPERATORS = {'25001': 'МТС', '25002': 'МегаФон', '25011': 'Yota', '25020': 'T2', '25099': 'Билайн'}
+NM_STATE_DISCONNECTED, NM_STATE_CONNECTED_GLOBAL = 20, 70
+NM_CONNECTIVITY_NONE, NM_CONNECTIVITY_FULL = 1, 4
+TECHNOLOGY = {0: 'gsm', 1: 'gsm', 2: 'umts', 3: 'edge', 4: 'hsdpa', 5: 'hsupa', 6: 'hspa', 7: 'lte', 12: 'nr', 13: 'nr'}
+
+
+def log(text):
+    try:
+        print('%.3f %s' % (time.monotonic(), text), flush=True)
+    except OSError:
+        pass
+
+
+def screen_is_on(panel_path=FRONT_PANEL_PATH):
+    """Return True when the front panel is lit (or unavailable), False while dark."""
+    try:
+        with open(panel_path, encoding='utf-8') as f:
+            return f.read().strip() == 'on'
+    except OSError:
+        return True
+
+
+def next_poll_seconds(panel_on):
+    return POLL_SECONDS if panel_on else POLL_DARK_SECONDS
+
+
+def registration(lines, prefix):
+    """The status field of +CREG, +CGREG or +CEREG, whichever form the answer has."""
+    for line in lines:
+        found = re.match(prefix + rb': *\d+, *(\d+)', line)
+        if found:
+            return REGISTRATION.get(int(found.group(1)), 'unknown')
+    return 'unknown'
+
+
+def operator(lines):
+    """The name and the access technology number from +COPS, or nothing while it is not on a network."""
+    for line in lines:
+        found = re.match(rb'\+COPS: *\d+, *\d+, *"([^"]*)"(?:, *(\d+))?', line)
+        if found:
+            act = int(found.group(2)) if found.group(2) else None
+            return found.group(1).decode('utf-8', 'replace'), act
+    return '', None
+
+
+def operator_name(number, providers=PROVIDERS):
+    """The modem gives only the network's number here. The name comes from a short list, then the system's."""
+    if not re.fullmatch(r'\d{5,6}', number):
+        return number
+    if number in KNOWN_OPERATORS:
+        return KNOWN_OPERATORS[number]
+    try:
+        root = xml.etree.ElementTree.parse(providers).getroot()
+    except (OSError, xml.etree.ElementTree.ParseError):
+        return number
+    for country in root.findall('country'):
+        for provider in country.findall('provider'):
+            for network in provider.findall('gsm/network-id'):
+                if (network.get('mcc') or '') + (network.get('mnc') or '') == number:
+                    return provider.findtext('name') or number
+    return number
+
+
+def signal_from_csq(lines):
+    for line in lines:
+        found = re.match(rb'\+CSQ: *(\d+)', line)
+        if found:
+            value = int(found.group(1))
+            return None if value == 99 else min(100, value * 100 // 31)
+    return None
+
+
+def signal_from_ecsq(lines):
+    """On LTE the signal field of +CSQ can stay unknown. The serving line of +ECSQ has RSRP in quarters of a dBm."""
+    for line in lines:
+        if not line.startswith(b'+ECSQ:'):
+            continue
+        fields = line.split(b':', 1)[1].split(b',')
+        if len(fields) < 10:
+            continue
+        try:
+            rsrp = int(fields[6])
+        except ValueError:
+            continue
+        if rsrp in (32767, -512, 0, 1) or rsrp > 0:
+            continue
+        return max(0, min(100, (rsrp // 4 + 130) * 100 // 50))
+    return None
+
+
+def sim_state(lines):
+    """Present, and what the SIM asks for. No card, and a card still starting, both read as not present."""
+    for line in lines:
+        found = re.match(rb'\+CPIN: *(.+)', line)
+        if found:
+            value = found.group(1).strip()
+            if value == b'READY':
+                return True, 'none'
+            if value == b'SIM PIN':
+                return True, 'pin'
+            if value == b'SIM PUK':
+                return True, 'puk'
+            return True, 'none'
+    return False, 'none'
+
+
+def attached(lines):
+    return any(re.match(rb'\+CGATT: *1', line) for line in lines)
+
+
+def data_is_up(route_table='/proc/net/route'):
+    """A default route over a modem interface: the data service set up a call."""
+    try:
+        with open(route_table) as f:
+            next(f)
+            for line in f:
+                fields = line.split()
+                if len(fields) > 1 and fields[1] == '00000000' and fields[0].startswith('ccmni'):
+                    return True
+    except (OSError, StopIteration):
+        pass
+    return False
+
+
+def read_state(answers, data_up=False, names=operator_name):
+    """What the bus should say, from the answers of one AT session."""
+    present, pin = sim_state(answers.get('AT+CPIN?', ()))
+    voice = registration(answers.get('AT+CREG?', ()), rb'\+CREG')
+    packet = registration(answers.get('AT+CEREG?', ()), rb'\+CEREG')
+    status = min((voice, packet), key=PREFERENCE.index)
+    name, act = operator(answers.get('AT+COPS?', ()))
+    name = names(name) if name else name
+    technology = TECHNOLOGY.get(act, '')
+    strength = signal_from_csq(answers.get('AT+CSQ', ()))
+    if strength is None:
+        strength = signal_from_ecsq(answers.get('AT+ECSQ', ()))
+    is_attached = attached(answers.get('AT+CGATT?', ()))
+    on_network = status in ('registered', 'roaming')
+    return {
+        SIM: {'Present': present, 'PinRequired': pin},
+        NETREG: {'Status': status, 'Name': name if on_network else '', 'Technology': technology if on_network else '',
+                 'Strength': (strength or 0) if on_network else 0},
+        CONNMAN: {'Attached': is_attached, 'Bearer': technology if is_attached and technology else 'none'},
+        CONTEXT: {'Active': data_up},
+    }
+
+
+class AtPort:
+    """One short session at a time: every user of this port takes the same lock, because two readers on the
+    kernel's port would take each other's answers."""
+
+    def session(self, commands, wait=3):
+        lock = os.open(AT_LOCK, os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError:
+                return None
+            fd = os.open(AT_PORT, os.O_RDWR | os.O_NONBLOCK)
+            try:
+                self.drain(fd)
+                self.command(fd, 'ATE0', wait)
+                self.command(fd, 'AT+COPS=3,0', wait)       # the operator by name, not by number
+                return {command: self.command(fd, command, wait) for command in commands}
+            finally:
+                os.close(fd)
+        finally:
+            os.close(lock)
+
+    @staticmethod
+    def drain(fd):
+        while select.select([fd], [], [], 0)[0]:
+            if not os.read(fd, 4096):
+                break
+
+    @staticmethod
+    def command(fd, command, wait):
+        os.write(fd, command.encode() + b'\r')
+        end = time.monotonic() + wait
+        buf, lines = b'', []
+        while time.monotonic() < end:
+            if not select.select([fd], [], [], 0.1)[0]:
+                continue
+            buf += os.read(fd, 4096)
+            while b'\r' in buf or b'\n' in buf:
+                line, buf = buf.replace(b'\n', b'\r').split(b'\r', 1)
+                line = line.strip()
+                if line:
+                    lines.append(line)
+                if FINAL.match(line):
+                    return lines
+        return lines
+
+
+def serve():
+    import dbus
+    import dbus.mainloop.glib
+    import dbus.service
+    from gi.repository import GLib
+
+    def typed(value):
+        if isinstance(value, bool):
+            return dbus.Boolean(value, variant_level=1)
+        if isinstance(value, str):
+            return dbus.String(value, variant_level=1)
+        return dbus.Byte(value, variant_level=1)
+
+    def part(interface):
+        """One interface as a base class: python-dbus finds a method by walking the class hierarchy for the
+        attribute with that name and interface, so several GetProperties need several classes."""
+        class Part(dbus.service.Object):
+            @dbus.service.method(interface, out_signature='a{sv}')
+            def GetProperties(self):
+                return dbus.Dictionary(self.properties[interface], signature='sv')
+
+            @dbus.service.signal(interface, signature='sv')
+            def PropertyChanged(self, name, value):
+                pass
+
+            @dbus.service.method(interface, in_signature='sv')
+            def SetProperty(self, name, value):
+                raise dbus.exceptions.DBusException('Not supported here', name='org.ofono.Error.NotImplemented')
+        return Part
+
+    parts = {interface: part(interface) for interface in (MODEM, SIM, NETREG, CONNMAN, CONTEXT)}
+
+    class Manager(dbus.service.Object):
+        def __init__(self, bus, modem):
+            super().__init__(bus, '/')
+            self.modem = modem
+
+        @dbus.service.method(OFONO + '.Manager', out_signature='a(oa{sv})')
+        def GetModems(self):
+            return [(dbus.ObjectPath(MODEM_PATH), dbus.Dictionary(self.modem.properties[MODEM], signature='sv'))]
+
+        @dbus.service.signal(OFONO + '.Manager', signature='oa{sv}')
+        def ModemAdded(self, path, properties):
+            pass
+
+        @dbus.service.signal(OFONO + '.Manager', signature='o')
+        def ModemRemoved(self, path):
+            pass
+
+    class Context(parts[CONTEXT]):
+        def __init__(self, bus):
+            super().__init__(bus, CONTEXT_PATH)
+            self.properties = {CONTEXT: {
+                'Active': typed(False), 'Type': typed('internet'), 'Name': typed('Internet'), 'Protocol': typed('ip'),
+                'AccessPointName': typed(''), 'Username': typed(''), 'Password': typed('')}}
+
+    class Modem(parts[MODEM], parts[SIM], parts[NETREG], parts[CONNMAN]):
+        def __init__(self, bus, context):
+            super().__init__(bus, MODEM_PATH)
+            self.context = context
+            self.properties = {
+                MODEM: {'Online': typed(False), 'Powered': typed(True), 'Lockdown': typed(False),
+                        'Emergency': typed(False), 'Manufacturer': typed('Unihertz'), 'Model': typed('Titan 2'),
+                        'Revision': typed(''), 'Serial': typed('titan2-modem'), 'Type': typed('hardware'),
+                        'Features': dbus.Array(['net', 'sim', 'gprs'], signature='s', variant_level=1),
+                        'Interfaces': dbus.Array([SIM, NETREG, CONNMAN], signature='s', variant_level=1)},
+                SIM: {'Present': typed(False), 'PinRequired': typed('none'),
+                      'LockedPins': dbus.Array([], signature='s', variant_level=1),
+                      'Retries': dbus.Dictionary({}, signature='sy', variant_level=1)},
+                NETREG: {'Status': typed('unknown'), 'Name': typed(''), 'Technology': typed(''), 'Strength': typed(0),
+                         'Mode': typed('auto')},
+                CONNMAN: {'Attached': typed(False), 'Bearer': typed('none'), 'Suspended': typed(False),
+                          'Powered': typed(True), 'RoamingAllowed': typed(True)},
+            }
+
+        @dbus.service.method(NETREG)
+        def Register(self):
+            pass
+
+        @dbus.service.method(NETREG, out_signature='a(oa{sv})')
+        def GetOperators(self):
+            return dbus.Array([], signature='(oa{sv})')
+
+        @dbus.service.method(NETREG, out_signature='a(oa{sv})')
+        def Scan(self):
+            return dbus.Array([], signature='(oa{sv})')
+
+        @dbus.service.method(CONNMAN, out_signature='a(oa{sv})')
+        def GetContexts(self):
+            return [(dbus.ObjectPath(CONTEXT_PATH), dbus.Dictionary(self.context.properties[CONTEXT], signature='sv'))]
+
+        @dbus.service.signal(CONNMAN, signature='oa{sv}')
+        def ContextAdded(self, path, properties):
+            pass
+
+        @dbus.service.signal(CONNMAN, signature='o')
+        def ContextRemoved(self, path):
+            pass
+
+        def set_value(self, interface, name, value):
+            """Stores a value and tells the bus, if it changed."""
+            target = self.context if interface == CONTEXT else self
+            new = typed(value)
+            if target.properties[interface].get(name) == new:
+                return False
+            target.properties[interface][name] = new
+            parts[interface].PropertyChanged(target, name, new)
+            return True
+
+    NM = 'org.freedesktop.NetworkManager'
+    NM_PROPERTIES = 'org.freedesktop.DBus.Properties'
+
+    class NetworkState(dbus.service.Object):
+        """Answers in NetworkManager's place while it stays masked on this phone. The indicator asks it whether
+        the phone is online and marks the panel with a no-connection icon otherwise. There are no devices to
+        manage yet, and the real service takes this name back when Wi-Fi arrives."""
+
+        def __init__(self, bus):
+            super().__init__(bus, '/org/freedesktop/NetworkManager')
+            self.up = False
+
+        def values(self):
+            empty = dbus.Array([], signature='o', variant_level=1)
+            return {'State': dbus.UInt32(NM_STATE_CONNECTED_GLOBAL if self.up else NM_STATE_DISCONNECTED, variant_level=1),
+                    'Connectivity': dbus.UInt32(NM_CONNECTIVITY_FULL if self.up else NM_CONNECTIVITY_NONE, variant_level=1),
+                    'NetworkingEnabled': dbus.Boolean(True, variant_level=1),
+                    'WirelessEnabled': dbus.Boolean(False, variant_level=1),
+                    'WirelessHardwareEnabled': dbus.Boolean(False, variant_level=1),
+                    'WwanEnabled': dbus.Boolean(True, variant_level=1),
+                    'WwanHardwareEnabled': dbus.Boolean(True, variant_level=1),
+                    'Devices': empty, 'AllDevices': empty, 'ActiveConnections': empty,
+                    'PrimaryConnection': dbus.ObjectPath('/', variant_level=1),
+                    'Version': dbus.String('titan2-modem-ofono', variant_level=1)}
+
+        @dbus.service.method(NM, out_signature='ao')
+        def GetDevices(self):
+            return dbus.Array([], signature='o')
+
+        @dbus.service.method(NM, out_signature='ao')
+        def GetAllDevices(self):
+            return dbus.Array([], signature='o')
+
+        @dbus.service.method(NM, out_signature='u')
+        def state(self):
+            return self.values()['State']
+
+        @dbus.service.signal(NM, signature='o')
+        def DeviceAdded(self, path):
+            pass
+
+        @dbus.service.signal(NM, signature='o')
+        def DeviceRemoved(self, path):
+            pass
+
+        @dbus.service.method(NM_PROPERTIES, in_signature='ss', out_signature='v')
+        def Get(self, interface, name):
+            return self.values()[name]
+
+        @dbus.service.method(NM_PROPERTIES, in_signature='s', out_signature='a{sv}')
+        def GetAll(self, interface):
+            return dbus.Dictionary(self.values(), signature='sv')
+
+        @dbus.service.signal(NM_PROPERTIES, signature='sa{sv}as')
+        def PropertiesChanged(self, interface, changed, invalidated):
+            pass
+
+        def set_up(self, up):
+            if up == self.up:
+                return
+            self.up = up
+            values = self.values()
+            self.PropertiesChanged(NM, dbus.Dictionary({k: values[k] for k in ('State', 'Connectivity')}, signature='sv'),
+                                   dbus.Array([], signature='s'))
+
+    class NetworkSettings(dbus.service.Object):
+        def __init__(self, bus):
+            super().__init__(bus, '/org/freedesktop/NetworkManager/Settings')
+
+        @dbus.service.method(NM + '.Settings', out_signature='ao')
+        def ListConnections(self):
+            return dbus.Array([], signature='o')
+
+    dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)
+    bus = dbus.SystemBus()
+    # NetworkManager asks for its name without queueing and cannot take it from another owner. So when it runs, or will
+    # run at this boot, this service never asks for it, not even as a fallback that would win during a restart.
+    nm_name = network_state = network_settings = None
+    if not os.path.exists(REAL_NETWORKMANAGER_AT_BOOT) and not bus.name_has_owner(NM):
+        nm_name = dbus.service.BusName(NM, bus)
+        network_state = NetworkState(bus)
+        network_settings = NetworkSettings(bus)
+    name = dbus.service.BusName(OFONO, bus)
+    context = Context(bus)
+    modem = Modem(bus, context)
+    manager = Manager(bus, modem)
+    port = AtPort()
+
+    def modem_is_ready():
+        try:
+            with open(READY_STATE) as f:
+                return f.read().split()[0] == 'md1:4' and os.path.exists(RADIO_DONE)
+        except OSError:
+            return False
+
+    def poll():
+        if not modem_is_ready():
+            modem.set_value(MODEM, 'Online', False)
+            return True
+        try:
+            answers = port.session(STATUS_COMMANDS)
+        except OSError as e:
+            log('AT session failed: %s' % e.strerror)
+            return True
+        if answers is None:
+            return True
+        modem.set_value(MODEM, 'Online', True)
+        up = data_is_up()
+        if network_state:
+            network_state.set_up(up)
+        state = read_state(answers, up)
+        for interface, values in state.items():
+            for key, value in values.items():
+                if modem.set_value(interface, key, value) and key in ('Status', 'Present', 'PinRequired', 'Attached', 'Active'):
+                    log('%s %s' % (key, value))
+        return True
+
+    timer_id = [None]
+    panel_on = [screen_is_on()]
+
+    def schedule_next():
+        if timer_id[0] is not None:
+            GLib.source_remove(timer_id[0])
+        timer_id[0] = GLib.timeout_add_seconds(next_poll_seconds(panel_on[0]), on_timer)
+
+    def on_timer():
+        timer_id[0] = None
+        panel_on[0] = screen_is_on()
+        poll()
+        schedule_next()
+        return False
+
+    def on_display_power(state, _reason):
+        now_on = bool(state)
+        was_on = panel_on[0]
+        panel_on[0] = now_on
+        if now_on and not was_on:
+            poll()
+        schedule_next()
+
+    bus.add_signal_receiver(
+        on_display_power,
+        signal_name='DisplayPowerStateChange',
+        dbus_interface='com.canonical.Unity.Screen',
+        path='/com/canonical/Unity/Screen',
+    )
+
+    poll()
+    schedule_next()
+    if nm_name:
+        log('serving %s and %s, %s %s %s' % (name.get_name(), nm_name.get_name(), manager, network_state, network_settings))
+    else:
+        log('serving %s, %s; NetworkManager answers for itself' % (name.get_name(), manager))
+    GLib.MainLoop().run()
+
+
+if __name__ == '__main__':
+    serve()

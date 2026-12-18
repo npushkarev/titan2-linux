@@ -1,0 +1,20 @@
+#!/bin/bash
+# Load Titan 2 rear touchscreen (Hynitron CST92xx @ 0x5a on I2C2) and rear OLED KMS driver.
+set -eu
+modules=/var/lib/titan2-native-dev/$(uname -r)/work
+
+if [ ! -e /sys/module/titan2_rear_touch_dev ]; then
+	insmod "$modules/titan2-rear-touch-dev/titan2-rear-touch-dev.ko"
+fi
+
+adapter=$(basename /sys/bus/platform/devices/11c22000.i2c/i2c-* 2>/dev/null || true)
+if [ -n "$adapter" ] && [ -e "/sys/bus/i2c/devices/$adapter" ]; then
+	number=${adapter#i2c-}
+	if [ ! -e "/sys/bus/i2c/devices/$number-005a" ]; then
+		echo titan2-rear-touch 0x5a > "/sys/bus/i2c/devices/$adapter/new_device"
+	fi
+fi
+
+if [ ! -e /sys/module/titan2_rear_kms ]; then
+	insmod "$modules/titan2-rear-kms/titan2-rear-kms.ko"
+fi

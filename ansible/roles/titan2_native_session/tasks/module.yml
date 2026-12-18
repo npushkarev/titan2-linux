@@ -1,0 +1,9 @@
+---
+- name: Build {{ native_session_module.name }} on the build host
+  delegate_to: localhost
+  ansible.builtin.command:
+    argv: >-
+      {{ [native_repo_root ~ '/ansible/bin/titan2-native-build', native_expected_release,
+          native_session_module.name, native_build_dir ~ '/' ~ native_session_module.name]
+         + (native_session_module.sources | map('regex_replace', '^', native_repo_root ~ '/') | list) }}
+  changed_when: true

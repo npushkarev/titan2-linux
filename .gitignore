@@ -1,0 +1,29 @@
+# Build artifacts & kernel outputs
+*.o
+*.ko
+*.mod
+*.mod.c
+*.order
+*.symvers
+.*.cmd
+.tmp_versions/
+*.img
+*.dtb
+*.dtbo
+
+# Python & caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+
+# Private local state, firmware backups & inventories (never commit)
+platform-driver/.cache/
+ansible/inventory/local.yml
+ansible/inventory/local.json
+*.pem
+*.key
+id_ed25519*
+known_hosts*
+.env
+.DS_Store

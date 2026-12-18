@@ -1,0 +1,11 @@
+---
+# Build, install, and load Bluetooth RFCOMM (with TTY) and BNEP profile kernel modules on native Titan 2.
+- name: Install native Bluetooth RFCOMM and BNEP profile modules on Titan 2
+  hosts: native_ram
+  gather_facts: false
+  become: false
+  any_errors_fatal: true
+  vars:
+    native_repo_root: "{{ playbook_dir }}/../.."
+  roles:
+    - titan2_native_bt_profiles

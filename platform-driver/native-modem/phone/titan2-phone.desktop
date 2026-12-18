@@ -1,0 +1,9 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Terminal=false
+Name=Телефон
+Exec=/usr/local/bin/titan2-phone
+Icon=/usr/share/icons/suru/apps/512/dialer-app.png
+X-Lomiri-Touch=true
+X-Lomiri-Single-Instance=true

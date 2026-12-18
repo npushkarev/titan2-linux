@@ -1,0 +1,6 @@
+# The Power app changes the profile through this one program, which accepts three words only.
+t2-lomiri ALL=(root) NOPASSWD: /usr/local/sbin/titan2-power-profile
+# The flashlight: on, off or status, nothing else is understood.
+t2-lomiri ALL=(root) NOPASSWD: /usr/local/sbin/titan2-torch
+# Bounded hardware controls: keyboard backlight, vibrator pulse, RTC sync, rear display, headset switch, GPU idle PM.
+t2-lomiri ALL=(root) NOPASSWD: /usr/local/sbin/titan2-hw-ctl

@@ -1,0 +1,11 @@
+---
+# Build, probe, and install native MT6878 SCP SensorHub (IIO sensors) on Titan 2.
+- name: Install or probe native MT6878 SCP SensorHub on Titan 2
+  hosts: native_ram
+  gather_facts: false
+  become: false
+  any_errors_fatal: true
+  vars:
+    native_repo_root: "{{ playbook_dir }}/../.."
+  roles:
+    - titan2_native_sensors

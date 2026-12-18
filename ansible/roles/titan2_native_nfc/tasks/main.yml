@@ -1,0 +1,149 @@
+---
+- name: Refuse any other device
+  ansible.builtin.assert:
+    that:
+      - native_expected_serial is match('^TITAN2[0-9A-Za-z]+$')
+      - native_identity_command is string
+      - native_nfc_poll_seconds | int >= 0
+      - native_nfc_poll_seconds | int <= 600
+- name: Check device identity
+  ansible.builtin.raw: "{{ native_identity_command }}"
+  register: native_nfc_identity
+  changed_when: false
+  failed_when: >-
+    native_nfc_identity.rc != 0 or
+    'NATIVE_RAM_SSH_IDENTITY_OK' not in native_nfc_identity.stdout
+# The controller's bus is the front touch's: titan2-i2c-dev must run it, FIFO-only, and nothing may own 0x08 on it.
+# VEN (GPIO11) must be low, the controller off, as the native boot leaves it.
+- name: Check the bus, the lines and the kernel
+  ansible.builtin.shell: |
+    set -eu
+    [ "$(uname -r)" = "{{ native_expected_release }}" ] || { echo "kernel $(uname -r)"; exit 1; }
+    bus=
+    for a in /sys/bus/i2c/devices/i2c-*; do
+      [ "$(cat "$a/name")" = 11c20000.i2c ] && bus=$(basename "$a")
+    done
+    [ -n "$bus" ] || { echo "no 11c20000.i2c adapter"; exit 1; }
+    [ "$(basename "$(readlink -f /sys/bus/platform/devices/11c20000.i2c/driver)")" = titan2-i2c-dev ] ||
+      { echo "11c20000.i2c is not run by titan2-i2c-dev"; exit 1; }
+    if [ -e "/sys/bus/i2c/devices/${bus#i2c-}-0008" ]; then
+      name=$(cat "/sys/bus/i2c/devices/${bus#i2c-}-0008/name" 2>/dev/null || true)
+      [ "$name" = titan2-st21nfc ] || { echo "0x08 has unexpected kernel client: $name"; exit 1; }
+    fi
+    [ -c "/dev/$bus" ] && [ -c /dev/gpiochip0 ] || { echo "no /dev/$bus or /dev/gpiochip0"; exit 1; }
+    ven=$(grep -h -E '^pin 11 .*pinctrl_paris' /sys/kernel/debug/pinctrl/*/pins | head -1 | awk '{print $NF}')
+    [ "${ven#???}" != "$ven" ] && [ "$(printf %s "$ven" | cut -c3)" = 0 ] || { echo "VEN is not low: $ven"; exit 1; }
+    echo "bus=$bus ven=low"
+  args:
+    executable: /bin/bash
+  register: native_nfc_check
+  changed_when: false
+- name: Build ST21NFC kernel module against running kernel SDK
+  delegate_to: localhost
+  ansible.builtin.command:
+    argv:
+      - "{{ native_repo_root }}/ansible/bin/titan2-native-build"
+      - "{{ native_expected_release }}"
+      - titan2-st21nfc-dev
+      - "{{ lookup('env', 'HOME') }}/.cache/titan2-native/{{ native_expected_release }}/titan2-st21nfc-dev"
+      - "{{ native_repo_root }}/platform-driver/native-nfc/kernel/Makefile"
+      - "{{ native_repo_root }}/platform-driver/native-nfc/kernel/st21nfc-core.h"
+      - "{{ native_repo_root }}/platform-driver/native-nfc/kernel/st21nfc-core.c"
+      - "{{ native_repo_root }}/platform-driver/native-nfc/kernel/titan2-st21nfc.c"
+  changed_when: true
+- name: Create ST21NFC kernel module and helper directories
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    mode: '0755'
+  loop:
+    - /usr/local/libexec/titan2-native
+    - "/var/lib/titan2-native-dev/{{ native_expected_release }}/work/titan2-st21nfc-dev"
+- name: Upload ST21NFC kernel module
+  ansible.builtin.copy:
+    src: "{{ lookup('env', 'HOME') }}/.cache/titan2-native/{{ native_expected_release }}/titan2-st21nfc-dev/titan2-st21nfc-dev.ko"
+    dest: "/var/lib/titan2-native-dev/{{ native_expected_release }}/work/titan2-st21nfc-dev/titan2-st21nfc-dev.ko"
+    mode: '0644'
+- name: Install ST21NFC loader and systemd unit
+  ansible.builtin.copy:
+    src: "{{ item.src }}"
+    dest: "{{ item.dest }}"
+    mode: "{{ item.mode }}"
+  loop:
+    - { src: titan2-st21nfc-load, dest: /usr/local/libexec/titan2-native/titan2-st21nfc-load, mode: '0755' }
+    - { src: titan2-st21nfc.service, dest: /etc/systemd/system/titan2-st21nfc.service, mode: '0644' }
+  loop_control:
+    label: "{{ item.dest }}"
+- name: Load ST21NFC kernel driver and verify /dev/st21nfc
+  ansible.builtin.raw: |
+    set -eu
+    systemctl daemon-reload
+    systemctl enable titan2-st21nfc.service
+    adapter_path=$(ls -d /sys/bus/platform/devices/11c20000.i2c/i2c-* 2>/dev/null | head -n 1 || true)
+    if [ -n "$adapter_path" ]; then
+      adapter=$(basename "$adapter_path")
+      bus_num=${adapter#i2c-}
+      if [ -e "/sys/bus/i2c/devices/${bus_num}-0008" ]; then
+        echo 0x08 > "/sys/bus/i2c/devices/${adapter}/delete_device"
+      fi
+    fi
+    if [ -d /sys/module/titan2_st21nfc_dev ]; then
+      rmmod titan2_st21nfc_dev
+    fi
+    systemctl restart titan2-st21nfc.service
+    test -c /dev/st21nfc
+  changed_when: true
+- name: Install titan2-nfc
+  ansible.builtin.copy:
+    src: "{{ native_repo_root }}/platform-driver/native-nfc/owner/titan2-nfc"
+    dest: "{{ native_nfc_tool }}"
+    owner: root
+    group: root
+    mode: '0755'
+- name: Create the NFC Reader app directory
+  ansible.builtin.file:
+    path: /usr/local/share/titan2-nfc
+    state: directory
+    mode: '0755'
+- name: Install the NFC Reader Lomiri app
+  ansible.builtin.copy:
+    src: "{{ item.src }}"
+    dest: "{{ item.dest }}"
+    mode: "{{ item.mode }}"
+  loop:
+    - { src: titan2-nfc-app, dest: /usr/local/bin/titan2-nfc-app, mode: '0755' }
+    - { src: Main.qml, dest: /usr/local/share/titan2-nfc/Main.qml, mode: '0644' }
+    - { src: titan2-nfc.desktop, dest: /usr/share/applications/titan2-nfc.desktop, mode: '0644' }
+  loop_control:
+    label: "{{ item.dest }}"
+- name: Install the NFC Reader sudoers rule
+  ansible.builtin.copy:
+    src: titan2-nfc.sudoers
+    dest: /etc/sudoers.d/zz-titan2-nfc
+    mode: '0440'
+    validate: /usr/sbin/visudo -cf %s
+- name: Start and stop the controller
+  ansible.builtin.command: timeout 30 /usr/bin/python3 -I -B {{ native_nfc_tool }} info
+  register: native_nfc_info
+  changed_when: false
+  failed_when: >-
+    native_nfc_info.rc != 0 or 'controller: NCI 2.' not in native_nfc_info.stdout
+- name: Wait for a tag
+  when: native_nfc_poll_seconds | int > 0
+  ansible.builtin.command: >-
+    timeout {{ native_nfc_poll_seconds | int + 30 }} /usr/bin/python3 -I -B {{ native_nfc_tool }} poll
+    --seconds {{ native_nfc_poll_seconds | int }} --summary
+  register: native_nfc_poll
+  changed_when: false
+  failed_when: native_nfc_poll.rc not in [0, 1] or 'polling for' not in native_nfc_poll.stdout
+- name: Check that the controller is off again
+  ansible.builtin.shell: |
+    set -eu
+    ven=$(grep -h -E '^pin 11 .*pinctrl_paris' /sys/kernel/debug/pinctrl/*/pins | head -1 | awk '{print $NF}')
+    [ "$(printf %s "$ven" | cut -c3)" = 0 ] || { echo "VEN is not low: $ven"; exit 1; }
+  args:
+    executable: /bin/bash
+  changed_when: false
+- name: Report
+  ansible.builtin.debug:
+    msg: "{{ [native_nfc_check.stdout] + native_nfc_info.stdout_lines + (native_nfc_poll.stdout_lines | default([])) }}"

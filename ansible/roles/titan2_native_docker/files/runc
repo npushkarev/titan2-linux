@@ -1,0 +1,4 @@
+#!/bin/sh
+# R89 has no bpf(2), and runc on cgroup v2 refuses to start without its device filter. --rootless=true makes
+# it ignore that error (vendor/.../fs2/fs2.go:192-196). Limits still apply. It works only with the cgroupfs driver.
+exec /usr/bin/runc --rootless=true "$@"

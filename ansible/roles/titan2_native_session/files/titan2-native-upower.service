@@ -1,0 +1,14 @@
+[Unit]
+Description=Battery state for Lomiri
+Documentation=man:upowerd(8)
+DefaultDependencies=no
+Conflicts=shutdown.target
+Before=shutdown.target
+After=titan2-native-bringup.service dbus.service
+
+[Service]
+Type=dbus
+BusName=org.freedesktop.UPower
+ExecStart=/usr/libexec/upowerd
+StateDirectory=upower
+Restart=on-failure

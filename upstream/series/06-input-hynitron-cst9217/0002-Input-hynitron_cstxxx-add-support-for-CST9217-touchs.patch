@@ -1,0 +1,176 @@
+From e1445f877fc77491b95ade95f449a8252db39ded Mon Sep 17 00:00:00 2001
+From: Nikita Pushkarev <nikita79194106849@gmail.com>
+Date: Fri, 18 Dec 2026 09:56:41 +0300
+Subject: [PATCH 2/2] Input: hynitron_cstxxx - add support for CST9217
+ touchscreen
+
+The Hynitron CST9217 capacitive touchscreen controller uses the same
+16-bit I2C command and touch-packet format as CST340 (0xd101/0xd109
+info mode, 0xd1fc checkcode, 0xd208 firmware version, 0xd000 touch
+report with 0xab check byte and 0xd000ab ACK), with four differences:
+
+- Supports up to 2 simultaneous fingers (13-byte report payload).
+- Checkcode magic is 0xcbcb0000 (vs 0xcaca0000 on CST340).
+- Does not require entering bootloader mode during normal probe.
+- Exposes panel resolution at register 0xd1f8, which can be used as
+  fallback when touchscreen-size-{x,y} are not provided in DT.
+
+Parameterize report_len, make bootloader_enter optional, query firmware
+info before input registration so the fallback resolution is available,
+and add the hynitron,cst9217 match entry.
+
+Verified protocol registers and probe identity (410x502, checkcode
+0xcbcb7530, firmware 0x01000006) on Unihertz Titan 2 rear display.
+
+Signed-off-by: Nikita Pushkarev <nikita79194106849@gmail.com>
+---
+ drivers/input/touchscreen/hynitron_cstxxx.c | 59 ++++++++++++++++-----
+ 1 file changed, 47 insertions(+), 12 deletions(-)
+
+diff --git a/drivers/input/touchscreen/hynitron_cstxxx.c b/drivers/input/touchscreen/hynitron_cstxxx.c
+index 49fb35c..a5b8f61 100644
+--- a/drivers/input/touchscreen/hynitron_cstxxx.c
++++ b/drivers/input/touchscreen/hynitron_cstxxx.c
+@@ -26,6 +26,7 @@
+ /* Per chip data */
+ struct hynitron_ts_chip_data {
+ 	unsigned int max_touch_num;
++	unsigned int report_len;
+ 	u32 ic_chkcode;
+ 	int (*firmware_info)(struct i2c_client *client);
+ 	int (*bootloader_enter)(struct i2c_client *client);
+@@ -40,6 +41,8 @@ struct hynitron_ts_data {
+ 	struct input_dev *input_dev;
+ 	struct touchscreen_properties prop;
+ 	struct gpio_desc *reset_gpio;
++	u16 fw_max_x;
++	u16 fw_max_y;
+ };
+ 
+ /*
+@@ -48,6 +51,7 @@ struct hynitron_ts_data {
+  */
+ #define CST3XX_FIRMWARE_INFO_START_CMD		0x01d1
+ #define CST3XX_FIRMWARE_INFO_END_CMD		0x09d1
++#define CST3XX_FIRMWARE_RES_REG			0xf8d1
+ #define CST3XX_FIRMWARE_CHK_CODE_REG		0xfcd1
+ #define CST3XX_FIRMWARE_VERSION_REG		0x08d2
+ #define CST3XX_FIRMWARE_VER_INVALID_VAL		0xa5a5a5a5
+@@ -180,6 +184,19 @@ static int cst3xx_firmware_info(struct i2c_client *client)
+ 
+ 	usleep_range(10000, 11000);
+ 
++	/* Read panel resolution reported by firmware if available. */
++	err = cst3xx_i2c_read_register(client, CST3XX_FIRMWARE_RES_REG,
++				       buf, 4);
++	if (!err) {
++		u16 max_x = get_unaligned_le16(buf);
++		u16 max_y = get_unaligned_le16(buf + 2);
++
++		if (max_x > 0 && max_x <= 4096 && max_y > 0 && max_y <= 4096) {
++			ts_data->fw_max_x = max_x;
++			ts_data->fw_max_y = max_y;
++		}
++	}
++
+ 	/* Read firmware version and test if firmware missing. */
+ 	err = cst3xx_i2c_read_register(client, CST3XX_FIRMWARE_VERSION_REG,
+ 				       buf, 4);
+@@ -187,7 +204,7 @@ static int cst3xx_firmware_info(struct i2c_client *client)
+ 		return err;
+ 
+ 	tmp = get_unaligned_le32(buf);
+-	if (tmp == CST3XX_FIRMWARE_VER_INVALID_VAL) {
++	if (!tmp || tmp == CST3XX_FIRMWARE_VER_INVALID_VAL) {
+ 		dev_err(&client->dev, "Device firmware missing\n");
+ 		return -ENODEV;
+ 	}
+@@ -298,7 +315,7 @@ static void cst3xx_touch_report(struct i2c_client *client)
+ 
+ 	/* Read and validate the first bits of input data. */
+ 	err = cst3xx_i2c_read_register(client, CST3XX_TOUCH_DATA_PART_REG,
+-				       buf, 28);
++				       buf, ts_data->chip->report_len);
+ 	if (err ||
+ 	    buf[6] != CST3XX_TOUCH_DATA_CHK_VAL ||
+ 	    buf[0] == CST3XX_TOUCH_DATA_CHK_VAL) {
+@@ -386,11 +403,16 @@ static int cst3xx_input_dev_int(struct i2c_client *client)
+ 	touchscreen_parse_properties(ts_data->input_dev, true, &ts_data->prop);
+ 
+ 	if (!ts_data->prop.max_x || !ts_data->prop.max_y) {
+-		dev_err(&client->dev,
+-			"Invalid x/y (%d, %d), using defaults\n",
+-			ts_data->prop.max_x, ts_data->prop.max_y);
+-		ts_data->prop.max_x = 1152;
+-		ts_data->prop.max_y = 1920;
++		if (ts_data->fw_max_x && ts_data->fw_max_y) {
++			ts_data->prop.max_x = ts_data->fw_max_x - 1;
++			ts_data->prop.max_y = ts_data->fw_max_y - 1;
++		} else {
++			dev_err(&client->dev,
++				"Invalid x/y (%d, %d), using defaults\n",
++				ts_data->prop.max_x, ts_data->prop.max_y);
++			ts_data->prop.max_x = 1152;
++			ts_data->prop.max_y = 1920;
++		}
+ 		input_abs_set_max(ts_data->input_dev,
+ 				  ABS_MT_POSITION_X, ts_data->prop.max_x);
+ 		input_abs_set_max(ts_data->input_dev,
+@@ -442,15 +464,17 @@ static int hyn_probe(struct i2c_client *client)
+ 
+ 	hyn_reset_proc(client, 60);
+ 
+-	err = ts_data->chip->bootloader_enter(client);
+-	if (err < 0)
+-		return err;
++	if (ts_data->chip->bootloader_enter) {
++		err = ts_data->chip->bootloader_enter(client);
++		if (err < 0)
++			return err;
++	}
+ 
+-	err = ts_data->chip->init_input(client);
++	err = ts_data->chip->firmware_info(client);
+ 	if (err < 0)
+ 		return err;
+ 
+-	err = ts_data->chip->firmware_info(client);
++	err = ts_data->chip->init_input(client);
+ 	if (err < 0)
+ 		return err;
+ 
+@@ -468,6 +492,7 @@ static int hyn_probe(struct i2c_client *client)
+ 
+ static const struct hynitron_ts_chip_data cst3xx_data = {
+ 	.max_touch_num		= 5,
++	.report_len		= 28,
+ 	.ic_chkcode		= 0xcaca0000,
+ 	.firmware_info		= &cst3xx_firmware_info,
+ 	.bootloader_enter	= &cst3xx_bootloader_enter,
+@@ -475,6 +500,15 @@ static const struct hynitron_ts_chip_data cst3xx_data = {
+ 	.report_touch		= &cst3xx_touch_report,
+ };
+ 
++static const struct hynitron_ts_chip_data cst9217_data = {
++	.max_touch_num		= 2,
++	.report_len		= 13,
++	.ic_chkcode		= 0xcbcb0000,
++	.firmware_info		= &cst3xx_firmware_info,
++	.init_input		= &cst3xx_input_dev_int,
++	.report_touch		= &cst3xx_touch_report,
++};
++
+ static const struct i2c_device_id hyn_tpd_id[] = {
+ 	{ .name = "hynitron_ts" },
+ 	{ /* sentinel */ },
+@@ -483,6 +517,7 @@ MODULE_DEVICE_TABLE(i2c, hyn_tpd_id);
+ 
+ static const struct of_device_id hyn_dt_match[] = {
+ 	{ .compatible = "hynitron,cst340", .data = &cst3xx_data },
++	{ .compatible = "hynitron,cst9217", .data = &cst9217_data },
+ 	{ /* sentinel */ },
+ };
+ MODULE_DEVICE_TABLE(of, hyn_dt_match);
+-- 
+2.53.0
+

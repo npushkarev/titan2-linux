@@ -1,0 +1,4 @@
+# Allow the Lomiri NFC Reader app to query chip info and run bounded tag polls only.
+t2-lomiri ALL=(root) NOPASSWD: /usr/local/sbin/titan2-nfc info
+t2-lomiri ALL=(root) NOPASSWD: /usr/local/sbin/titan2-nfc poll --seconds 15
+t2-lomiri ALL=(root) NOPASSWD: /usr/local/sbin/titan2-nfc poll --seconds 15 --summary

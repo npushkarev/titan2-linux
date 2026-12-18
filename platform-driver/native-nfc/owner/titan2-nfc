@@ -1,0 +1,669 @@
+#!/usr/bin/env python3
+"""NFC on the Titan 2 with no Linux NFC stack. The ST21NFC controller speaks NCI 2.0 on I2C address 0x08 of
+11c20000.i2c; its VEN is GPIO11 and its IRQ is GPIO2, both through the GPIO character device. Each run powers the
+controller with stock's reset pulses, starts it as stock's HAL does (CORE_RESET, CORE_INIT, NFC mode on, CORE_INIT),
+does its work, switches NFC mode off as the HAL does on close, and holds VEN low again. It sends no firmware, no
+CORE_SET_CONFIG and no other vendor command, and it only reads tags.
+    titan2-nfc info                         the controller's NCI version
+    titan2-nfc poll [--seconds N] [--uid] [--summary]
+                                            wait for one tag (20 s by default) and print its type and NDEF records;
+                                            --uid adds the tag's UID, --summary prints record types and sizes only"""
+import argparse
+import ctypes
+import fcntl
+import os
+import select
+import sys
+import time
+
+BUS_NAME = '11c20000.i2c'
+ADDRESS = 0x08
+CHIP = '/dev/gpiochip0'
+CHIP_LABEL = 'pinctrl_paris'
+VEN, IRQ = 11, 2
+IDLE = 0x7e
+# Stock's reset: VEN 0 for 20 ms, 1 for 10-11 ms, 0 for 20 ms, 1 for 10-11 ms (platform-driver/nfc/transport.md).
+RESET_PULSES = ((0, 0.020), (1, 0.011), (0, 0.020), (1, 0.011))
+RECEIVE_CALLS = 6  # stock's bound on the reads for one header
+# titan2-i2c-dev runs 11c20000.i2c (the front touch's bus) FIFO-only: it refuses any message over 16 bytes. The
+# controller keeps its place between reads, so a long packet is read in pieces; a packet to it must fit one message.
+CHUNK = 16
+ANSWER_S = 1.0
+# While the controller restarts (after NFC mode on, for one) its IRQ reads high and it sends only idle bytes.
+IDLE_RETRY_S = 0.005
+
+# The commands stock's HAL (AOSP hardware/st/nfc, st21nfc/hal_wrapper.cc) sends when it opens and closes.
+CORE_RESET = bytes.fromhex('20000101')
+CORE_INIT = bytes.fromhex('2001020000')
+NFC_MODE_ON = bytes.fromhex('2f02020201')
+NFC_MODE_OFF = bytes.fromhex('2f02020200')
+# ISO-DEP tags through the ISO-DEP interface in poll mode; T1T, T2T and T3T stay on the frame interface.
+DISCOVER_MAP = bytes.fromhex('210004' '01' '040102')
+# Poll NFC-A, NFC-B, NFC-F and NFC-V in every discovery period; no listen mode.
+DISCOVER = bytes.fromhex('210309' '04' '0001' '0101' '0201' '0601')
+DEACTIVATE = bytes.fromhex('21060100')  # to idle
+
+# Kinds (MT, GID or connection, OID) this tool waits for.
+CORE_RESET_NTF = (3, 0, 0x00)
+CORE_CONN_CREDITS_NTF = (3, 0, 0x06)
+CORE_GENERIC_ERROR_NTF = (3, 0, 0x07)
+CORE_INTERFACE_ERROR_NTF = (3, 0, 0x08)
+RF_DISCOVER_NTF = (3, 1, 0x03)
+RF_INTF_ACTIVATED_NTF = (3, 1, 0x05)
+RF_DEACTIVATE_NTF = (3, 1, 0x06)
+RF_DATA = (0, 0, 0)  # data on the static RF connection
+
+TECHNOLOGIES = {0x00: 'NFC-A', 0x01: 'NFC-B', 0x02: 'NFC-F', 0x06: 'NFC-V'}
+PROTOCOLS = {0x01: 'T1T', 0x02: 'T2T', 0x03: 'T3T', 0x04: 'ISO-DEP', 0x05: 'NFC-DEP', 0x06: 'T5T'}
+INTERFACES = {0x01: 'frame', 0x02: 'ISO-DEP', 0x03: 'NFC-DEP'}
+URI_PREFIXES = ('', 'http://www.', 'https://www.', 'http://', 'https://', 'tel:', 'mailto:',
+                'ftp://anonymous:anonymous@', 'ftp://ftp.', 'ftps://', 'sftp://', 'smb://', 'nfs://', 'ftp://',
+                'dav://', 'news:', 'telnet://', 'imap:', 'rtsp://', 'urn:', 'pop:', 'sip:', 'sips:', 'tftp:',
+                'btspp://', 'btl2cap://', 'btgoep://', 'tcpobex://', 'irdaobex://', 'file://', 'urn:epc:id:',
+                'urn:epc:tag:', 'urn:epc:pat:', 'urn:epc:raw:', 'urn:epc:', 'urn:nfc:')
+NDEF_LIMIT = 4096
+SW_OK = b'\x90\x00'
+
+I2C_SLAVE = 0x0703
+ST21NFC_DEV = '/dev/st21nfc'
+ST21NFC_GET_WAKEUP = (0xea << 8) | 0x01
+ST21NFC_PULSE_RESET = (0xea << 8) | 0x02
+ST21NFC_POWER_OFF = (0xea << 8) | 0x07
+GPIO_V2_LINE_FLAG_INPUT = 1 << 2
+GPIO_V2_LINE_FLAG_OUTPUT = 1 << 3
+GPIO_V2_LINE_FLAG_EDGE_RISING = 1 << 4
+GPIO_V2_LINE_ATTR_ID_OUTPUT_VALUES = 2
+GPIO_V2_LINE_EVENT_SIZE = 48
+
+
+class LineAttribute(ctypes.Structure):
+    _fields_ = [('id', ctypes.c_uint32), ('padding', ctypes.c_uint32), ('value', ctypes.c_uint64)]
+
+
+class ConfigAttribute(ctypes.Structure):
+    _fields_ = [('attr', LineAttribute), ('mask', ctypes.c_uint64)]
+
+
+class LineConfig(ctypes.Structure):
+    _fields_ = [('flags', ctypes.c_uint64), ('num_attrs', ctypes.c_uint32), ('padding', ctypes.c_uint32 * 5),
+                ('attrs', ConfigAttribute * 10)]
+
+
+class LineRequest(ctypes.Structure):
+    _fields_ = [('offsets', ctypes.c_uint32 * 64), ('consumer', ctypes.c_char * 32), ('config', LineConfig),
+                ('num_lines', ctypes.c_uint32), ('event_buffer_size', ctypes.c_uint32), ('padding', ctypes.c_uint32 * 5),
+                ('fd', ctypes.c_int32)]
+
+
+class LineValues(ctypes.Structure):
+    _fields_ = [('bits', ctypes.c_uint64), ('mask', ctypes.c_uint64)]
+
+
+class ChipInfo(ctypes.Structure):
+    _fields_ = [('name', ctypes.c_char * 32), ('label', ctypes.c_char * 32), ('lines', ctypes.c_uint32)]
+
+
+def iowr(nr, size):
+    return (3 << 30) | (size << 16) | (0xb4 << 8) | nr
+
+
+GPIO_GET_CHIPINFO = (2 << 30) | (ctypes.sizeof(ChipInfo) << 16) | (0xb4 << 8) | 0x01
+GPIO_V2_GET_LINE = iowr(0x07, ctypes.sizeof(LineRequest))
+GPIO_V2_LINE_GET_VALUES = iowr(0x0e, ctypes.sizeof(LineValues))
+GPIO_V2_LINE_SET_VALUES = iowr(0x0f, ctypes.sizeof(LineValues))
+
+
+class NfcError(Exception):
+    pass
+
+
+class Idle(NfcError):
+    """The IRQ was high but the controller sent only idle bytes: it is still starting."""
+
+
+def kind(packet):
+    return packet[0] >> 5, packet[0] & 0x0f, packet[1] & 0x3f
+
+
+def printable(text):
+    """Tag text as it is, with control characters escaped so that a tag cannot drive the terminal."""
+    return ''.join(c if c.isprintable() else '\\x%02x' % ord(c) if ord(c) < 0x100 else '\\u%04x' % ord(c)
+                   for c in text)
+
+
+def read_packet(read, wait_irq, seconds):
+    """One NCI packet, or None when the IRQ stays low. Idle bytes are dropped before the first header byte only."""
+    if not wait_irq(seconds):
+        return None
+    head = bytearray()
+    for _ in range(RECEIVE_CALLS - 1):
+        chunk = read(3 - len(head))
+        if not head:
+            chunk = chunk.lstrip(bytes([IDLE]))
+        head += chunk
+        if len(head) == 3:
+            break
+    if not head:
+        raise Idle('only idle bytes in %d reads' % (RECEIVE_CALLS - 1))
+    if len(head) != 3:
+        raise NfcError('NCI header cut short')
+    payload = bytearray()
+    while len(payload) < head[2]:
+        piece = read(min(CHUNK, head[2] - len(payload)))
+        if not piece:
+            break
+        payload += piece
+    if len(payload) != head[2]:
+        raise NfcError('short payload: %d of %d bytes' % (len(payload), head[2]))
+    return bytes(head) + bytes(payload)
+
+
+class Link:
+    """NCI packets over three bus functions: read(n), write(bytes) and wait_irq(seconds) -> bool. It counts the
+    static RF connection's credits as they come and drops the firmware's trace notifications (GID 0xF); every other
+    packet waits in `pending` until someone asks for its kind."""
+
+    def __init__(self, read, write, wait_irq):
+        self.read, self.write, self.wait_irq = read, write, wait_irq
+        self.pending = []
+        self.credits = 0
+
+    def send(self, packet):
+        if len(packet) > CHUNK:
+            raise NfcError('a %d-byte packet does not fit the bus (%d bytes a message)' % (len(packet), CHUNK))
+        self.write(packet)
+
+    def receive(self, seconds):
+        end = time.monotonic() + seconds
+        while True:
+            try:
+                p = read_packet(self.read, self.wait_irq, max(0.0, end - time.monotonic()))
+            except Idle:
+                if time.monotonic() >= end:
+                    return None
+                time.sleep(IDLE_RETRY_S)  # the bus is the front touch's too
+                continue
+            if p is None:
+                return None
+            k = kind(p)
+            if k[0] == 3 and k[1] == 0xf:
+                continue
+            if k == CORE_CONN_CREDITS_NTF:
+                body = p[3:]
+                for i in range(1, 1 + 2 * (body[0] if body else 0), 2):
+                    if i + 1 < len(body) and body[i] == 0:
+                        self.credits += body[i + 1]
+            return p
+
+    def wait_for(self, kinds, seconds=ANSWER_S):
+        """The first packet of one of `kinds`, looking first at those that arrived meanwhile; None after `seconds`."""
+        for i, p in enumerate(self.pending):
+            if kind(p) in kinds:
+                return self.pending.pop(i)
+        end = time.monotonic() + seconds
+        while True:
+            left = end - time.monotonic()
+            p = self.receive(left) if left > 0 else None
+            if p is None:
+                return None
+            if kind(p) in kinds:
+                return p
+            if kind(p) != CORE_CONN_CREDITS_NTF:  # already counted
+                self.pending.append(p)
+
+    def command(self, packet, name, seconds=ANSWER_S):
+        """Sends a command and returns its response payload; a status other than OK is an error."""
+        self.send(packet)
+        rsp = self.wait_for({(2, packet[0] & 0x0f, packet[1] & 0x3f)}, seconds)
+        if rsp is None:
+            raise NfcError('no answer to %s' % name)
+        if len(rsp) < 4 or rsp[3] != 0:
+            raise NfcError('%s refused, status %02x' % (name, rsp[3] if len(rsp) > 3 else 0xff))
+        return rsp[3:]
+
+    def drain(self, seconds):
+        """Whatever the controller says until it falls silent for `seconds`."""
+        while True:
+            p = self.receive(seconds)
+            if p is None:
+                return
+            if kind(p) != CORE_CONN_CREDITS_NTF:
+                self.pending.append(p)
+
+    def transceive(self, payload, seconds=ANSWER_S):
+        """One frame to the tag on the static RF connection and the tag's answer, its segments joined."""
+        end = time.monotonic() + seconds
+        while self.credits < 1:
+            if self.wait_for({CORE_CONN_CREDITS_NTF}, max(0.0, end - time.monotonic())) is None:
+                raise NfcError('no credit to send on the RF connection')
+        self.send(bytes([0x00, 0x00, len(payload)]) + payload)
+        self.credits -= 1
+        answer = bytearray()
+        while True:
+            p = self.wait_for({RF_DATA, CORE_INTERFACE_ERROR_NTF, RF_DEACTIVATE_NTF}, seconds)
+            if p is None:
+                raise NfcError('the tag did not answer')
+            if kind(p) == CORE_INTERFACE_ERROR_NTF:
+                raise NfcError('the tag left or failed, status %02x' % p[3])
+            if kind(p) == RF_DEACTIVATE_NTF:
+                raise NfcError('the tag left the field')
+            answer += p[3:]
+            if not p[0] & 0x10:  # the last segment
+                return bytes(answer)
+
+
+class KernelHardware:
+    """Kernel ST21NFC driver (/dev/st21nfc) with hardware GPIO IRQ and reset ioctl."""
+
+    def __init__(self, path=ST21NFC_DEV):
+        self.fd = os.open(path, os.O_RDWR | os.O_CLOEXEC)
+        self.events = True
+        self.kernel = True
+
+    def read(self, n):
+        return os.read(self.fd, n)
+
+    def write(self, packet):
+        if os.write(self.fd, packet) != len(packet):
+            raise NfcError('short write')
+
+    def irq_high(self):
+        return fcntl.ioctl(self.fd, ST21NFC_GET_WAKEUP) > 0
+
+    def wait_irq(self, seconds):
+        if self.irq_high():
+            return True
+        if seconds <= 0:
+            return False
+        ready, _, _ = select.select([self.fd], [], [], seconds)
+        return bool(ready)
+
+    def power_on(self):
+        fcntl.ioctl(self.fd, ST21NFC_PULSE_RESET)
+
+    def close(self):
+        if self.fd is not None:
+            try:
+                fcntl.ioctl(self.fd, ST21NFC_POWER_OFF)
+            except OSError:
+                pass
+            os.close(self.fd)
+            self.fd = None
+
+
+class Hardware:
+    """The controller's VEN and IRQ lines and its I2C bus. Opening it changes no pin: VEN is requested low, as it is."""
+
+    def __init__(self):
+        self.chip = self.ven = self.irq = self.i2c = None
+        self.events = False
+        try:
+            bus = find_bus()
+            self.chip = os.open(CHIP, os.O_RDWR | os.O_CLOEXEC)
+            info = bytearray(ChipInfo())
+            fcntl.ioctl(self.chip, GPIO_GET_CHIPINFO, info, True)
+            if ChipInfo.from_buffer(info).label.decode() != CHIP_LABEL:
+                raise NfcError('%s is not %s' % (CHIP, CHIP_LABEL))
+            self.ven = request_line(self.chip, VEN, GPIO_V2_LINE_FLAG_OUTPUT, 0)
+            try:  # rising edges wake the wait; without an interrupt for the line, the level is polled
+                self.irq = request_line(self.chip, IRQ, GPIO_V2_LINE_FLAG_INPUT | GPIO_V2_LINE_FLAG_EDGE_RISING)
+                self.events = True
+            except OSError:
+                self.irq = request_line(self.chip, IRQ, GPIO_V2_LINE_FLAG_INPUT)
+            self.i2c = os.open(bus, os.O_RDWR | os.O_CLOEXEC)
+            fcntl.ioctl(self.i2c, I2C_SLAVE, ADDRESS)
+        except BaseException:
+            self.close()
+            raise
+
+    def read(self, n):
+        return os.read(self.i2c, n)
+
+    def write(self, packet):
+        if os.write(self.i2c, packet) != len(packet):
+            raise NfcError('short write')
+
+    def irq_high(self):
+        buf = bytearray(LineValues(bits=0, mask=1))
+        fcntl.ioctl(self.irq, GPIO_V2_LINE_GET_VALUES, buf, True)
+        return LineValues.from_buffer(buf).bits & 1 == 1
+
+    def wait_irq(self, seconds):
+        end = time.monotonic() + seconds
+        while not self.irq_high():
+            left = end - time.monotonic()
+            if left <= 0:
+                return False
+            if self.events:
+                if select.select([self.irq], [], [], left)[0]:
+                    os.read(self.irq, GPIO_V2_LINE_EVENT_SIZE * 16)
+            else:
+                time.sleep(min(left, 0.002))
+        return True
+
+    def ven_set(self, value):
+        fcntl.ioctl(self.ven, GPIO_V2_LINE_SET_VALUES, bytearray(LineValues(bits=value & 1, mask=1)), True)
+
+    def power_on(self):
+        for value, seconds in RESET_PULSES:
+            self.ven_set(value)
+            time.sleep(seconds)
+
+    def close(self):
+        if self.ven is not None:
+            try:
+                self.ven_set(0)
+            except OSError:
+                pass
+        for fd in (self.i2c, self.irq, self.ven, self.chip):
+            if fd is not None:
+                os.close(fd)
+        self.chip = self.ven = self.irq = self.i2c = None
+
+
+def request_line(chip, offset, flags, value=None):
+    req = LineRequest()
+    req.offsets[0] = offset
+    req.num_lines = 1
+    req.consumer = b'titan2-nfc'
+    req.config.flags = flags
+    if value is not None:
+        req.config.num_attrs = 1
+        req.config.attrs[0].attr.id = GPIO_V2_LINE_ATTR_ID_OUTPUT_VALUES
+        req.config.attrs[0].attr.value = value
+        req.config.attrs[0].mask = 1
+    buf = bytearray(req)
+    fcntl.ioctl(chip, GPIO_V2_GET_LINE, buf, True)
+    return LineRequest.from_buffer(buf).fd
+
+
+def find_bus(sysfs='/sys/bus/i2c/devices'):
+    for entry in sorted(os.listdir(sysfs)):
+        if not entry.startswith('i2c-'):
+            continue
+        try:
+            with open(os.path.join(sysfs, entry, 'name')) as f:
+                if f.read().strip() == BUS_NAME:
+                    return '/dev/' + entry
+        except OSError:
+            continue
+    raise NfcError('no I2C adapter for %s' % BUS_NAME)
+
+
+def controller_info(ntf):
+    """What CORE_RESET_NTF says about the controller: NCI version and, at stock HAL's offsets, ST's hardware and
+    firmware versions. It holds no serial number."""
+    body = ntf[3:]
+    if len(body) < 5:
+        return 'CORE_RESET_NTF too short'
+    text = 'NCI %d.%d, manufacturer %02x' % (body[2] >> 4, body[2] & 0x0f, body[3])
+    info = body[5:5 + body[4]]
+    if body[3] == 0x02 and len(info) >= 6:  # STMicroelectronics: pdata[8] hardware, pdata[10..13] firmware
+        text += ', hardware %02x, firmware %s' % (info[0], '.'.join('%02x' % b for b in info[2:6]))
+    return text
+
+
+def start(link, power_on):
+    """Power and start the controller as stock's HAL does. Returns the last CORE_RESET_NTF."""
+    power_on()
+    link.drain(0.5)  # its power-on CORE_RESET_NTF and traces
+    link.pending.clear()
+    link.command(CORE_RESET, 'CORE_RESET')
+    ntf = link.wait_for({CORE_RESET_NTF})
+    if ntf is None:
+        raise NfcError('no CORE_RESET_NTF after CORE_RESET')
+    link.command(CORE_INIT, 'CORE_INIT')
+    link.drain(0.1)
+    link.command(NFC_MODE_ON, 'NFC mode on')
+    # Switching the mode resets the controller. The HAL sends CORE_INIT anyway when no CORE_RESET_NTF comes in 500 ms.
+    ntf = link.wait_for({CORE_RESET_NTF}, 0.5) or ntf
+    link.command(CORE_INIT, 'CORE_INIT')
+    link.drain(0.1)
+    link.pending.clear()
+    return ntf
+
+
+def stop(link):
+    """NFC mode off, as stock's HAL sends it on close. VEN goes low afterwards in any case."""
+    try:
+        link.command(NFC_MODE_OFF, 'NFC mode off')
+        time.sleep(0.05)  # the HAL lets the controller process it
+    except (OSError, NfcError):
+        pass
+
+
+def activation(ntf):
+    """The fields of RF_INTF_ACTIVATED_NTF this tool uses."""
+    b = ntf[3:]
+    if len(b) < 7 or len(b) < 7 + b[6]:
+        raise NfcError('RF_INTF_ACTIVATED_NTF too short')
+    tag = {'interface': b[1], 'protocol': b[2], 'technology': b[3], 'credits': b[5], 'uid': b'', 'sak': None}
+    params = b[7:7 + b[6]]
+    if b[3] == 0x00 and len(params) >= 3:  # NFC-A poll: SENS_RES, NFCID1, SEL_RES
+        n = params[2]
+        tag['uid'] = bytes(params[3:3 + n])
+        if len(params) > 4 + n and params[3 + n] == 1:
+            tag['sak'] = params[4 + n]
+    elif b[3] == 0x01 and len(params) >= 5:  # NFC-B poll: SENSB_RES length, SENSB_RES from byte 2: NFCID0, ...
+        tag['uid'] = bytes(params[1:5])
+    elif b[3] == 0x02 and len(params) >= 10:  # NFC-F poll: bit rate, SENSF_RES length, SENSF_RES from byte 2: NFCID2
+        tag['uid'] = bytes(params[2:10])
+    elif b[3] == 0x06 and len(params) >= 10:  # NFC-V poll: RES_FLAG, DSFID, UID least significant byte first
+        tag['uid'] = bytes(reversed(params[2:10]))
+    return tag
+
+
+def describe_tag(tag, show_uid):
+    text = '%s, %s through the %s interface' % (
+        TECHNOLOGIES.get(tag['technology'], 'technology %02x' % tag['technology']),
+        PROTOCOLS.get(tag['protocol'], 'protocol %02x' % tag['protocol']),
+        INTERFACES.get(tag['interface'], '%02x' % tag['interface']))
+    if tag['sak'] is not None:
+        text += ', SAK %02x' % tag['sak']
+    if tag['uid']:
+        text += ', UID ' + (tag['uid'].hex(':') if show_uid else '%d bytes' % len(tag['uid']))
+    return text
+
+
+def ndef_records(message):
+    """(TNF, type, payload) for each record of an NDEF message; chunked records are not joined."""
+    i = 0
+    while i < len(message):
+        h = message[i]
+        i += 1
+        if i >= len(message):
+            raise NfcError('NDEF record header cut short')
+        tlen = message[i]
+        i += 1
+        if h & 0x10:
+            plen = message[i]
+            i += 1
+        else:
+            plen = int.from_bytes(message[i:i + 4], 'big')
+            i += 4
+        idlen = 0
+        if h & 0x08:
+            idlen = message[i]
+            i += 1
+        rtype = bytes(message[i:i + tlen])
+        i += tlen + idlen
+        payload = bytes(message[i:i + plen])
+        i += plen
+        if len(payload) != plen:
+            raise NfcError('NDEF record cut short')
+        yield h & 0x07, rtype, payload
+        if h & 0x40:
+            return
+
+
+def describe_record(tnf, rtype, payload, summary):
+    if tnf == 1 and rtype == b'U' and payload:
+        if summary:
+            return 'URI, %d bytes' % len(payload)
+        prefix = URI_PREFIXES[payload[0]] if payload[0] < len(URI_PREFIXES) else ''
+        return 'URI ' + printable(prefix + payload[1:].decode('utf-8', 'replace'))
+    if tnf == 1 and rtype == b'T' and payload:
+        lang = payload[1:1 + (payload[0] & 0x3f)].decode('ascii', 'replace')
+        if summary:
+            return 'text (%s), %d bytes' % (printable(lang), len(payload))
+        text = payload[1 + (payload[0] & 0x3f):].decode('utf-16' if payload[0] & 0x80 else 'utf-8', 'replace')
+        return 'text (%s) %s' % (printable(lang), printable(text))
+    # Media and external types are only named: one of them is the Wi-Fi tag, which holds a password.
+    names = {1: 'well-known', 2: 'media', 3: 'absolute URI', 4: 'external'}
+    return '%s type %s, %d bytes' % (names.get(tnf, 'TNF %d' % tnf), printable(rtype.decode('ascii', 'replace')),
+                                     len(payload))
+
+
+def t2t_tlv_ndef(data):
+    """The NDEF message in a Type 2 tag's data area, b'' when it holds none, None when more data is needed."""
+    i = 0
+    while i < len(data):
+        t = data[i]
+        if t == 0x00:
+            i += 1
+            continue
+        if t == 0xfe:
+            return b''
+        if i + 1 >= len(data):
+            return None
+        n, skip = data[i + 1], 2
+        if n == 0xff:
+            if i + 3 >= len(data):
+                return None
+            n, skip = int.from_bytes(data[i + 2:i + 4], 'big'), 4
+        if t == 0x03:
+            body = data[i + skip:i + skip + n]
+            return bytes(body) if len(body) == n else None
+        i += skip + n
+    return None
+
+
+def read_t2t(link):
+    """A Type 2 tag's NDEF message through the frame interface, None when it has no NDEF area."""
+    def read(page):
+        answer = link.transceive(bytes([0x30, page]))
+        if len(answer) != 17 or answer[-1] != 0:
+            raise NfcError('READ of page %d failed' % page)
+        return answer[:16]
+    cc = read(3)
+    if cc[0] != 0xe1:
+        return None
+    size = min(cc[2] * 8, NDEF_LIMIT)
+    data = bytearray(cc[4:])
+    page = 7
+    while True:
+        message = t2t_tlv_ndef(data)
+        if message is not None or len(data) >= size:
+            return message or b''
+        data += read(page)
+        page += 4
+
+
+def read_t4t(link):
+    """A Type 4 tag's NDEF file through the ISO-DEP interface, None when the tag has no NDEF application. Nothing else
+    is selected, so a payment card gives None and nothing more."""
+    def apdu(command):
+        answer = link.transceive(command)
+        if len(answer) < 2:
+            raise NfcError('short APDU answer')
+        return answer[:-2], answer[-2:]
+    if apdu(bytes.fromhex('00a4040007d276000085010100'))[1] != SW_OK:
+        return None
+    if apdu(bytes.fromhex('00a4000c02e103'))[1] != SW_OK:
+        return None
+    cc, sw = apdu(bytes.fromhex('00b000000f'))
+    if sw != SW_OK or len(cc) < 15 or cc[7] != 0x04:
+        return None
+    mle = max(1, min(int.from_bytes(cc[3:5], 'big'), 0xf0))
+    if apdu(bytes.fromhex('00a4000c02') + bytes(cc[9:11]))[1] != SW_OK:
+        return None
+    head, sw = apdu(bytes.fromhex('00b0000002'))
+    if sw != SW_OK or len(head) != 2:
+        return None
+    length = min(int.from_bytes(head, 'big'), NDEF_LIMIT)
+    message = bytearray()
+    while len(message) < length:
+        offset = 2 + len(message)
+        part, sw = apdu(bytes([0x00, 0xb0, offset >> 8, offset & 0xff, min(mle, length - len(message))]))
+        if sw != SW_OK or not part:
+            raise NfcError('READ BINARY failed at %d' % offset)
+        message += part
+    return bytes(message[:length])
+
+
+def poll(link, seconds, show_uid, summary, out=print):
+    """Discovery until one tag is activated, then its NDEF records. Returns 0 for a tag, 1 for none."""
+    link.command(DISCOVER_MAP, 'RF_DISCOVER_MAP')
+    link.command(DISCOVER, 'RF_DISCOVER')
+    try:
+        out('polling for %d s' % seconds)
+        ntf = link.wait_for({RF_INTF_ACTIVATED_NTF, RF_DISCOVER_NTF}, seconds)
+        if ntf is None:
+            out('no tag')
+            return 1
+        if kind(ntf) == RF_DISCOVER_NTF:  # several tags or protocols: take the first one offered
+            b = ntf[3:]
+            link.command(bytes([0x21, 0x04, 0x03, b[0], b[1], 0x02 if b[1] == 0x04 else 0x01]), 'RF_DISCOVER_SELECT')
+            ntf = link.wait_for({RF_INTF_ACTIVATED_NTF})
+            if ntf is None:
+                raise NfcError('the selected tag was not activated')
+        tag = activation(ntf)
+        link.credits = tag['credits']
+        out('tag: ' + describe_tag(tag, show_uid))
+        if tag['protocol'] == 0x02 and tag['interface'] == 0x01:
+            message = read_t2t(link)
+        elif tag['protocol'] == 0x04 and tag['interface'] == 0x02:
+            message = read_t4t(link)
+        else:
+            out('this tool reads NDEF from T2T and ISO-DEP tags only')
+            return 0
+        if message is None:
+            out('no NDEF')
+        elif not message:
+            out('empty NDEF')
+        else:
+            for tnf, rtype, payload in ndef_records(message):
+                out('record: ' + describe_record(tnf, rtype, payload, summary))
+        return 0
+    finally:
+        try:
+            link.command(DEACTIVATE, 'RF_DEACTIVATE')
+            link.wait_for({RF_DEACTIVATE_NTF}, 0.3)
+        except (OSError, NfcError):
+            pass
+
+
+def main(argv):
+    parser = argparse.ArgumentParser(prog='titan2-nfc', description=__doc__.split('\n')[0])
+    sub = parser.add_subparsers(dest='action', required=True)
+    sub.add_parser('info')
+    p = sub.add_parser('poll')
+    p.add_argument('--seconds', type=int, default=20)
+    p.add_argument('--uid', action='store_true')
+    p.add_argument('--summary', action='store_true')
+    args = parser.parse_args(argv)
+    if args.action == 'poll' and not 1 <= args.seconds <= 600:
+        parser.error('--seconds must be 1-600')
+    hw = None
+    try:
+        hw = KernelHardware() if os.path.exists(ST21NFC_DEV) else Hardware()
+        link = Link(hw.read, hw.write, hw.wait_irq)
+        ntf = start(link, hw.power_on)
+        try:
+            mode = ' (kernel /dev/st21nfc)' if getattr(hw, 'kernel', False) else ('' if hw.events else ' (IRQ polled)')
+            print('controller: ' + controller_info(ntf) + mode, flush=True)
+            if args.action == 'poll':
+                return poll(link, args.seconds, args.uid, args.summary, out=lambda s: print(s, flush=True))
+            return 0
+        finally:
+            stop(link)
+    except (OSError, NfcError) as e:
+        print('titan2-nfc: %s' % e, file=sys.stderr)
+        return 1
+    finally:
+        if hw is not None:
+            hw.close()
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))

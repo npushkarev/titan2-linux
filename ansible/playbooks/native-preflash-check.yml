@@ -1,0 +1,55 @@
+---
+# Read-only state to look at before asking for Fastboot. It changes nothing on the phone. The R87
+# and R84 paths stay on the list because those are the rollback images: they stop in their initramfs
+# when a pinned binary changed or their /lib/modules directory exists.
+- name: Read-only state before a boot_a write
+  hosts: native_ram
+  gather_facts: false
+  become: false
+  any_errors_fatal: true
+  vars:
+    ansible_ssh_retries: 0
+    ansible_ssh_use_tty: false
+  tasks:
+    - name: Refuse any other device
+      ansible.builtin.assert:
+        that:
+          - native_expected_serial is match('^TITAN2[0-9A-Za-z]+$')
+          - native_identity_command is string
+    - name: Check device identity
+      ansible.builtin.raw: "{{ native_identity_command }}"
+      register: preflash_identity
+      changed_when: false
+      failed_when: preflash_identity.rc != 0 or 'NATIVE_RAM_SSH_IDENTITY_OK' not in preflash_identity.stdout
+    - name: Read the state
+      ansible.builtin.raw: |
+        set +e
+        uname -r; cat /proc/sys/kernel/random/boot_id; cut -d' ' -f1 /proc/uptime
+        tr '\0' ' ' </proc/1/cmdline; echo
+        echo "--- pinned binaries: R87 and R84 need these hashes to reach the root"
+        sha256sum /usr/lib/systemd/systemd /usr/bin/ip /usr/bin/python3.12 /usr/bin/udevadm /usr/lib/systemd/systemd-user-sessions /usr/sbin/sshd
+        apt-mark showhold | tr '\n' ' '; echo
+        echo "--- paths that stop R87 or R84 at boot: all must be absent"
+        ls -d /lib/modules/7.2.0-native-t2-vt-no-binder-native-front-r87 /usr/lib/modules/7.2.0-native-t2-vt-no-binder-native-front-r87 /lib/modules/7.2.0-native-t2-vt-no-binder-native-front-r84 /usr/lib/modules/7.2.0-native-t2-vt-no-binder-native-front-r84 2>&1 | cut -c1-120
+        echo "--- anything else on /lib/modules"
+        ls /lib/modules 2>&1 | head; ls /var/lib/initramfs-tools 2>&1 | head -3; dpkg -l 'linux-image*' 2>/dev/null | grep -c '^ii'
+        echo "--- boot target: the unit name must stay free in /etc; the initramfs writes it under /run"
+        ls -d /etc/systemd/system/titan2-native.target 2>&1 | cut -c1-120
+        ls /etc/systemd/system/titan2-native.target.wants /etc/systemd/system/native-r87.target.wants 2>&1 | cut -c1-120
+        grep -rls 'native-r[0-9]*\.target' /etc/systemd/system /usr/local/lib/systemd /usr/local/libexec 2>/dev/null | head
+        echo "--- software path to Fastboot"
+        ls -l /sys/bus/platform/devices/1c00a000.watchdog/driver /sys/bus/platform/devices/1c00a000.watchdog:reboot-mode/driver 2>&1 | sed 's/.*-> //' | cut -c1-120
+        ls /sys/class/watchdog 2>&1 | tr '\n' ' '; echo
+        ls /run/systemd/reboot-param /run/nextroot 2>&1 | cut -c1-80
+        echo "--- writers and filesystem"
+        systemctl list-jobs --no-legend --no-pager | head -5
+        ps -eo comm= | grep -E '^(apt|apt-get|dpkg|unattended-upgr|make|gcc|cc1|ld)$' | sort | uniq -c
+        dumpe2fs -h /dev/sdc75 2>/dev/null | grep -E '^(Filesystem state|FS Error count|First orphan inode):'
+        df -h / | tail -n 1
+        echo "--- ttyGS0"
+        systemctl is-active titan2-native-usb-console.service serial-getty@ttyGS0.service | tr '\n' ' '; echo
+      register: preflash_state
+      changed_when: false
+    - name: Show the state
+      ansible.builtin.debug:
+        var: preflash_state.stdout_lines

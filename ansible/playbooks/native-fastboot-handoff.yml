@@ -1,0 +1,42 @@
+---
+# Ask the running native kernel to restart into LK Fastboot, once. This writes no partition: a flash
+# stays a separate operation by hand, and no playbook flashes. The durable directory makes a second
+# run under the same name refuse: if Fastboot does not appear, ask the user what is on the screen,
+# do not run this again, and do not delete the directory. Each planned handoff has its own name.
+# Close the USB console client first.
+#   ansible-playbook -i INVENTORY ansible/playbooks/native-fastboot-handoff.yml \
+#     -e handoff_name=r89-to-r90 -e handoff_confirmed=true
+- name: One normal restart into Fastboot
+  hosts: native_ram
+  gather_facts: false
+  become: false
+  any_errors_fatal: true
+  vars:
+    ansible_ssh_retries: 0
+    ansible_ssh_use_tty: false
+    handoff_guard: /var/lib/native-titan2-{{ handoff_name }}-normal-handoff-r1
+  tasks:
+    - name: Refuse any other device
+      ansible.builtin.assert:
+        that:
+          - native_expected_serial is match('^TITAN2[0-9A-Za-z]+$')
+          - native_identity_command is string
+          - handoff_name is defined
+          - handoff_name is match('^r[0-9]+-to-r[0-9]+$')
+          - handoff_confirmed | default(false) | bool
+    - name: Check device identity
+      ansible.builtin.raw: "{{ native_identity_command }}"
+      register: handoff_identity
+      changed_when: false
+      failed_when: handoff_identity.rc != 0 or 'NATIVE_RAM_SSH_IDENTITY_OK' not in handoff_identity.stdout
+    - name: Refuse while a job or package tool runs
+      ansible.builtin.raw: >-
+        test -z "$(systemctl list-jobs --no-legend --no-pager)" &&
+        ! ps -eo comm= | grep -Eq '^(apt|apt-get|dpkg|unattended-upgr|make|gcc|cc1|ld)$' &&
+        test ! -e /run/systemd/reboot-param
+      changed_when: false
+    - name: Claim the one attempt, then request the restart
+      ansible.builtin.raw: >-
+        mkdir -m 700 {{ handoff_guard | quote }} && sync &&
+        /usr/bin/systemctl --no-block --no-wall --reboot-argument=bootloader reboot
+      changed_when: true

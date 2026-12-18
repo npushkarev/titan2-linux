@@ -1,0 +1,10 @@
+[Unit]
+Description=Mobile data through the modem
+BindsTo=titan2-modem.service
+After=titan2-modem.service systemd-resolved.service
+
+[Service]
+ExecStart=/usr/local/libexec/titan2-native/titan2-modem-data
+Restart=on-failure
+RestartSec=15
+ExecStopPost=/usr/local/libexec/titan2-native/titan2-modem-data --clean

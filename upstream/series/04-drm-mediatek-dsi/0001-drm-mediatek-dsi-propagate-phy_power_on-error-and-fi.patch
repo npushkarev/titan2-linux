@@ -1,0 +1,66 @@
+From 4efc5a96e2f013d2d4ad38b95cef2b25df7aa908 Mon Sep 17 00:00:00 2001
+From: Nikita Pushkarev <nikita79194106849@gmail.com>
+Date: Fri, 18 Dec 2026 09:56:40 +0300
+Subject: [PATCH] drm/mediatek: dsi: propagate phy_power_on() error and fix
+ refcount unwind
+
+Fix three error-handling gaps in mtk_dsi_poweron() and its bridge
+pre-enable caller:
+
+1. When mipi_dsi_pixel_format_to_bpp() fails after ++dsi->refcount,
+   jump to err_refcount so dsi->refcount is decremented instead of
+   staying permanently elevated.
+2. Check the return value of phy_power_on(dsi->phy) and unwind
+   dsi->refcount on failure instead of enabling clocks on an unpowered
+   PHY.
+3. In mtk_dsi_bridge_atomic_pre_enable(), return early if
+   mtk_dsi_poweron() fails instead of calling mtk_dsi_lane_ready() and
+   mtk_dsi_clk_hs_mode() on an unpowered DSI block.
+
+Fixes: 2e54c14e310f ("drm/mediatek: Add DSI sub driver")
+Signed-off-by: Nikita Pushkarev <nikita79194106849@gmail.com>
+---
+ drivers/gpu/drm/mediatek/mtk_dsi.c | 12 +++++++++---
+ 1 file changed, 9 insertions(+), 3 deletions(-)
+
+diff --git a/drivers/gpu/drm/mediatek/mtk_dsi.c b/drivers/gpu/drm/mediatek/mtk_dsi.c
+index 49dfc0f..9e0f141 100644
+--- a/drivers/gpu/drm/mediatek/mtk_dsi.c
++++ b/drivers/gpu/drm/mediatek/mtk_dsi.c
+@@ -703,7 +703,7 @@ static int mtk_dsi_poweron(struct mtk_dsi *dsi)
+ 	ret = mipi_dsi_pixel_format_to_bpp(dsi->format);
+ 	if (ret < 0) {
+ 		dev_err(dev, "Unknown MIPI DSI format %d\n", dsi->format);
+-		return ret;
++		goto err_refcount;
+ 	}
+ 	bit_per_pixel = ret;
+ 
+@@ -716,7 +716,11 @@ static int mtk_dsi_poweron(struct mtk_dsi *dsi)
+ 		goto err_refcount;
+ 	}
+ 
+-	phy_power_on(dsi->phy);
++	ret = phy_power_on(dsi->phy);
++	if (ret < 0) {
++		dev_err(dev, "Failed to power on PHY: %d\n", ret);
++		goto err_refcount;
++	}
+ 
+ 	ret = clk_prepare_enable(dsi->engine_clk);
+ 	if (ret < 0) {
+@@ -854,8 +858,10 @@ static void mtk_dsi_bridge_atomic_pre_enable(struct drm_bridge *bridge,
+ 	int ret;
+ 
+ 	ret = mtk_dsi_poweron(dsi);
+-	if (ret < 0)
++	if (ret < 0) {
+ 		drm_err(drm, "failed to power on dsi\n");
++		return;
++	}
+ 
+ 	mtk_dsi_lane_ready(dsi);
+ 	mtk_dsi_clk_hs_mode(dsi, 1);
+-- 
+2.53.0
+

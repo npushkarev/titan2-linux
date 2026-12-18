@@ -1,0 +1,39 @@
+From a807cefee56718c2b13bd2f5155b8ff90f1975e5 Mon Sep 17 00:00:00 2001
+From: Nikita Pushkarev <nikita79194106849@gmail.com>
+Date: Fri, 18 Dec 2026 09:56:42 +0300
+Subject: [PATCH 1/3] spmi: mtk-pmif: fix bank calculation in RCS IRQ handler
+
+Each SPMI_SLV_*_EINT register packs four 8-bit slave interrupt status
+fields (PMIF_RCS_IRQ_MASK is 0xff, shifted by 8 * bank, matching
+mtk_spmi_rcs_irq_eoi()).
+
+mtk_spmi_handle_chained_irq() divides the bit index by 7 instead of 8.
+When bit 7 is set, bank evaluates to 1 so val &= ~(0xff << 8) clears the
+wrong byte and leaves bit 7 set forever, locking up the CPU in hard IRQ
+context. Similarly, bits 14..15, 21..23, and 28..31 map to the wrong
+slave ID (and bits 28..31 shift a 32-bit mask by 32).
+
+Divide bit by 8 so bank matches the 8-bit per-slave field width.
+
+Fixes: ab1b3469fc28 ("spmi: mtk-pmif: Implement Request Capable Slave (RCS) interrupt")
+Signed-off-by: Nikita Pushkarev <nikita79194106849@gmail.com>
+---
+ drivers/spmi/spmi-mtk-pmif.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/drivers/spmi/spmi-mtk-pmif.c b/drivers/spmi/spmi-mtk-pmif.c
+index 1048420..b49149e 100644
+--- a/drivers/spmi/spmi-mtk-pmif.c
++++ b/drivers/spmi/spmi-mtk-pmif.c
+@@ -493,7 +493,7 @@ static void mtk_spmi_handle_chained_irq(struct irq_desc *desc)
+ 
+ 		while (val) {
+ 			u8 bit = __ffs(val);
+-			u8 bank = bit / 7;
++			u8 bank = bit / 8;
+ 			u8 sid = ((i - SPMI_SLV_3_0_EINT) * 4) + bank;
+ 
+ 			val &= ~(PMIF_RCS_IRQ_MASK << (8 * bank));
+-- 
+2.53.0
+

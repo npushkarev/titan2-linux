@@ -1,0 +1,30 @@
+From 3f397c265017103787e11f4fb4414e0cd439929b Mon Sep 17 00:00:00 2001
+From: Nikita Pushkarev <nikita79194106849@gmail.com>
+Date: Fri, 18 Dec 2026 12:37:29 +0300
+Subject: [PATCH 0/2] rtc: add MediaTek MT6685 SPMI PMIC RTC driver
+
+This series adds Device Tree bindings and a mainline Linux RTC driver
+for the MediaTek MT6685 SPMI companion PMIC (clock buffer and RTC),
+verified on Unihertz Titan 2 (MediaTek MT6878) hardware:
+
+1. Device Tree binding schema (mediatek,mt6685-rtc.yaml).
+2. SPMI regmap RTC driver (rtc-mt6685.c) with calendar timekeeping,
+   hardware alarm support preserving upper NVMEM metadata bits, Kconfig,
+   Makefile, and MAINTAINERS entries.
+
+Nikita Pushkarev (2):
+  dt-bindings: rtc: add MediaTek MT6685 SPMI RTC
+  rtc: mt6685: add MediaTek MT6685 SPMI PMIC RTC driver
+
+ .../bindings/rtc/mediatek,mt6685-rtc.yaml     |  52 ++
+ MAINTAINERS                                   |   2 +
+ drivers/rtc/Kconfig                           |  12 +
+ drivers/rtc/Makefile                          |   1 +
+ drivers/rtc/rtc-mt6685.c                      | 482 ++++++++++++++++++
+ 5 files changed, 549 insertions(+)
+ create mode 100644 Documentation/devicetree/bindings/rtc/mediatek,mt6685-rtc.yaml
+ create mode 100644 drivers/rtc/rtc-mt6685.c
+
+-- 
+2.53.0
+

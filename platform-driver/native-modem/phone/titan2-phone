@@ -1,0 +1,596 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""The phone in the desktop session. With --session it shows incoming calls and messages from titan2-modem-phone and
+keeps the messages. With no option it is the Phone app, and with --messages the same app on its messages page.
+
+Numbers and text stay in this user's own database and on the screen. They are not logged."""
+import datetime
+import os
+import sqlite3
+import subprocess
+import sys
+import time
+
+BUS_NAME = 'org.titan2.Phone'
+OBJECT_PATH = '/org/titan2/Phone'
+INTERFACE = 'org.titan2.Phone'
+REFRESH_SECONDS = 30
+IDLE_REFRESH_SECONDS = 120
+RING_SECONDS = 2
+RING_BUZZ_MS = 900
+MESSAGE_BUZZ_MS = 300
+RINGTONE = '/usr/share/sounds/lomiri/ringtones/Bliss.ogg'
+MESSAGE_SOUND = '/usr/share/sounds/lomiri/notifications/Xylo.ogg'
+SNAP_TIMEOUT = 2147483647
+QML = '/usr/local/share/titan2-phone/Main.qml'
+PHONE_APP = 'application:///titan2-phone.desktop'
+MESSAGES_APP = 'application:///titan2-messages.desktop'
+STATE_TEXT = {'incoming': 'Входящий вызов', 'waiting': 'Второй вызов', 'dialing': 'Набор номера', 'alerting': 'Идут гудки',
+              'active': 'Разговор', 'held': 'На удержании'}
+HIDDEN_NUMBER = 'Скрытый номер'
+
+
+def log(text):
+    print(text, flush=True)
+
+
+def database_path():
+    base = os.environ.get('XDG_DATA_HOME') or os.path.join(os.path.expanduser('~'), '.local', 'share')
+    return os.path.join(base, 'titan2-phone', 'phone.sqlite')
+
+
+def to_epoch(sent, fallback):
+    """A message's own time, when the network gave a sensible one."""
+    try:
+        return datetime.datetime.fromisoformat(sent).timestamp()
+    except (TypeError, ValueError):
+        return fallback
+
+
+class Store:
+    """This user's messages and call list."""
+
+    def __init__(self, path=None, clock=time.time):
+        self.clock = clock
+        path = path or database_path()
+        if path != ':memory:':
+            os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+            fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
+            os.close(fd)
+        self.db = sqlite3.connect(path, timeout=5)
+        self.db.row_factory = sqlite3.Row
+        self.db.execute('PRAGMA journal_mode=WAL')
+        self.db.executescript('''
+            CREATE TABLE IF NOT EXISTS messages (id INTEGER PRIMARY KEY, source TEXT UNIQUE, remote TEXT NOT NULL,
+                body TEXT NOT NULL, time REAL NOT NULL, outgoing INTEGER NOT NULL, state TEXT NOT NULL, unread INTEGER NOT NULL);
+            CREATE INDEX IF NOT EXISTS messages_remote ON messages (remote, time);
+            CREATE TABLE IF NOT EXISTS calls (id INTEGER PRIMARY KEY, remote TEXT NOT NULL, time REAL NOT NULL,
+                kind TEXT NOT NULL, seconds INTEGER NOT NULL);
+        ''')
+        self.db.commit()
+
+    def version(self):
+        return self.db.execute('PRAGMA data_version').fetchone()[0]
+
+    def add_incoming(self, source, remote, body, sent):
+        """Returns False when this message is here already: a second delivery of one the session took but could not
+        acknowledge."""
+        now = self.clock()
+        with self.db:
+            cursor = self.db.execute('INSERT OR IGNORE INTO messages (source, remote, body, time, outgoing, state, unread) '
+                                     "VALUES (?, ?, ?, ?, 0, 'received', 1)", (source, remote, body, to_epoch(sent, now)))
+        return cursor.rowcount > 0
+
+    def add_outgoing(self, remote, body):
+        with self.db:
+            cursor = self.db.execute('INSERT INTO messages (remote, body, time, outgoing, state, unread) '
+                                     "VALUES (?, ?, ?, 1, 'sending', 0)", (remote, body, self.clock()))
+        return cursor.lastrowid
+
+    def set_state(self, message, state):
+        with self.db:
+            self.db.execute('UPDATE messages SET state = ? WHERE id = ?', (state, message))
+
+    def mark_read(self, remote):
+        with self.db:
+            self.db.execute('UPDATE messages SET unread = 0 WHERE remote = ?', (remote,))
+
+    def threads(self):
+        rows = self.db.execute('''
+            SELECT m.remote AS remote, m.body AS body, m.time AS time, m.outgoing AS outgoing,
+                   (SELECT COUNT(*) FROM messages u WHERE u.remote = m.remote AND u.unread = 1) AS unread
+            FROM messages m WHERE m.id = (SELECT id FROM messages x WHERE x.remote = m.remote ORDER BY x.time DESC, x.id DESC LIMIT 1)
+            ORDER BY m.time DESC''').fetchall()
+        return [dict(row) for row in rows]
+
+    def thread(self, remote):
+        rows = self.db.execute('SELECT id, body, time, outgoing, state FROM messages WHERE remote = ? ORDER BY time, id',
+                               (remote,)).fetchall()
+        return [dict(row) for row in rows]
+
+    def add_call(self, remote, kind, seconds):
+        with self.db:
+            self.db.execute('INSERT INTO calls (remote, time, kind, seconds) VALUES (?, ?, ?, ?)',
+                            (remote, self.clock(), kind, seconds))
+
+    def calls(self, limit=100):
+        rows = self.db.execute('SELECT remote, time, kind, seconds FROM calls ORDER BY time DESC, id DESC LIMIT ?',
+                               (limit,)).fetchall()
+        return [dict(row) for row in rows]
+
+
+def play_file(path):
+    """Starts pw-play on one file and returns the process, or None if there is no player. The player is the session's own
+    child, so the sound stops with the session."""
+    try:
+        return subprocess.Popen(['pw-play', '--volume=1.0', path], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL, close_fds=True)
+    except OSError as e:
+        log('no sound: %s' % e.strerror)
+        return None
+
+
+class Session:
+    """Keeps what the modem service says on the screen. phone and notifications are bus proxies, or stand-ins in the
+    tests."""
+
+    def __init__(self, phone, notifications, store, dispatch, clock=time.time, vibrate=lambda milliseconds: None,
+                 play=lambda path: None, exists=os.path.exists):
+        self.phone = phone
+        self.notifications = notifications
+        self.store = store
+        self.dispatch = dispatch
+        self.clock = clock
+        self.vibrate = vibrate
+        self.play = play            # path in, a process-like object with poll() and terminate() out, or None
+        self.exists = exists
+        self.ringtone = None
+        self.ringtone_failed = False
+        self.short = []
+        self.calls = {}
+        self.message_notes = {}
+
+    def notify(self, summary, body, icon, actions=(), hints=None, replaces=0, timeout=-1):
+        """The notification's id, or 0 when the shell is not there to show it."""
+        try:
+            return int(self.notifications.Notify('Телефон', replaces, icon, summary, body, list(actions), hints or {}, timeout))
+        except Exception as e:
+            if replaces:        # the one to replace is gone: the person pressed it, or the shell restarted
+                return self.notify(summary, body, icon, actions, hints, 0, timeout)
+            name = e.get_dbus_name() if hasattr(e, 'get_dbus_name') else type(e).__name__
+            log('no notification shown: %s' % name)
+            return 0
+
+    def close(self, note):
+        if note:
+            try:
+                self.notifications.CloseNotification(note)
+            except Exception as e:
+                log('a notification stays: %s' % type(e).__name__)
+
+    def refresh(self):
+        try:
+            calls = self.phone.Calls()
+            messages = self.phone.Messages()
+        except Exception as e:
+            log('the modem service does not answer: %s' % type(e).__name__)
+            return True
+        self.sync_calls(calls)
+        self.sync_messages(messages)
+        return True
+
+    def show_call(self, entry, call):
+        number = entry['number'] or HIDDEN_NUMBER
+        hints = {'x-lomiri-snap-decisions': 'true', 'x-lomiri-snap-decisions-timeout': SNAP_TIMEOUT}
+        if entry['state'] in ('incoming', 'waiting'):
+            actions = ['answer', 'Ответить', 'reject', 'Отклонить']
+            hints['x-lomiri-private-affirmative-tint'] = 'true'
+        else:                   # the shell refuses a decision with one button
+            actions = ['open', 'Телефон', 'hangup', 'Завершить']
+            hints['x-lomiri-private-rejection-tint'] = 'true'
+        entry['note'] = self.notify(STATE_TEXT.get(entry['state'], 'Вызов'), number, 'dialer-app', actions, hints, entry.get('note', 0), 0)
+        entry['shown'] = (entry['state'], entry['number'])
+
+    def sync_calls(self, calls):
+        seen = set()
+        for call, state, number, incoming in calls:
+            call = int(call)
+            seen.add(call)
+            entry = self.calls.get(call)
+            if entry is None:
+                entry = self.calls[call] = {'state': str(state), 'number': str(number), 'incoming': bool(incoming), 'note': 0,
+                                            'connected': 0, 'rejected': False}
+            entry['state'] = str(state)
+            entry['number'] = str(number)
+            if entry['state'] == 'active' and not entry['connected']:
+                entry['connected'] = self.clock()
+            if entry.get('shown') != (entry['state'], entry['number']):
+                self.show_call(entry, call)
+        for call in [c for c in self.calls if c not in seen]:
+            self.call_ended(self.calls.pop(call))
+        self.sync_ringtone()
+
+    def call_ended(self, entry):
+        self.close(entry['note'])
+        number = entry['number']
+        seconds = int(self.clock() - entry['connected']) if entry['connected'] else 0
+        if entry['connected']:
+            kind = 'in' if entry['incoming'] else 'out'
+        elif not entry['incoming']:
+            kind = 'out-none'
+        elif entry['rejected']:
+            kind = 'rejected'
+        else:
+            kind = 'missed'
+            self.notify('Пропущенный вызов', number or HIDDEN_NUMBER, 'dialer-app')
+        self.store.add_call(number, kind, seconds)
+
+    def sync_messages(self, messages):
+        for source, fields in messages:
+            source = str(source)
+            remote, body = str(fields.get('sender', '')), str(fields.get('text', ''))
+            added = self.store.add_incoming(source, remote, body, str(fields.get('sent', '')))
+            try:
+                self.phone.Acknowledge(source)
+            except Exception as e:
+                log('a message stays with the modem service: %s' % type(e).__name__)
+            if added:
+                self.vibrate(MESSAGE_BUZZ_MS)
+                self.message_sound()
+                note = self.notify(remote, body[:300], 'messaging-app', ['default', 'Открыть'])
+                if note:
+                    self.message_notes[note] = remote
+
+    def ringing(self):
+        return any(entry['state'] == 'incoming' for entry in self.calls.values())
+
+    def needs_ring_timer(self):
+        """True while an incoming call needs periodic buzz/ringtone checks or short sound children need reaping."""
+        return bool(self.ringing() or self.short)
+
+    def sync_ringtone(self):
+        """The ringtone plays in a loop while a call is incoming and stops at once when it is not. A player that is
+        missing or fails once is not tried again for this call, so the buzz carries on alone."""
+        if not self.ringing():
+            if self.ringtone is not None:
+                try:
+                    self.ringtone.terminate()
+                except OSError:
+                    pass
+            self.ringtone = None
+            self.ringtone_failed = False
+            return
+        if self.ringtone is not None:
+            code = self.ringtone.poll()
+            if code is None:
+                return
+            self.ringtone = None
+            if code != 0:
+                self.ringtone_failed = True
+        if self.ringtone_failed:
+            return
+        try:
+            self.ringtone = self.play(RINGTONE)
+        except Exception as e:
+            log('no ringtone: %s' % type(e).__name__)
+        if self.ringtone is None:
+            self.ringtone_failed = True
+
+    def message_sound(self):
+        if not self.exists(MESSAGE_SOUND):
+            return
+        try:
+            process = self.play(MESSAGE_SOUND)
+        except Exception as e:
+            log('no message sound: %s' % type(e).__name__)
+            return
+        if process is not None:
+            self.short.append(process)
+
+    def ring(self):
+        """A ringing call buzzes, and its tone starts again when it has played out."""
+        self.short = [p for p in self.short if p.poll() is None]    # reaps the finished message sounds
+        if self.ringing():
+            self.vibrate(RING_BUZZ_MS)
+        self.sync_ringtone()
+        return True
+
+    def on_action(self, note, action):
+        note, action = int(note), str(action)
+        if note in self.message_notes:
+            self.message_notes.pop(note)
+            self.dispatch(MESSAGES_APP)
+            return
+        for call, entry in self.calls.items():
+            if entry['note'] == note:
+                self.call_action(call, entry, action)
+                return
+
+    def on_hanging_up(self, call):
+        entry = self.calls.get(int(call))
+        if entry:
+            entry['rejected'] = True
+
+    def call_action(self, call, entry, action):
+        entry['note'] = 0       # a pressed decision goes away by itself; the next state of the call shows a new one
+        try:
+            if action == 'answer':
+                self.phone.Answer(call)
+            elif action in ('reject', 'hangup'):
+                entry['rejected'] = True
+                self.phone.Hangup(call)
+            elif action == 'open':
+                self.dispatch(PHONE_APP)
+        except Exception as e:
+            name = e.get_dbus_name() if hasattr(e, 'get_dbus_name') else type(e).__name__
+            log('the call action failed: %s' % name)
+            entry['shown'] = None
+        self.refresh()
+
+
+def run_session():
+    import dbus
+    import dbus.mainloop.glib
+    from gi.repository import GLib
+    dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)
+    system, desktop = dbus.SystemBus(), dbus.SessionBus()
+    phone = dbus.Interface(system.get_object(BUS_NAME, OBJECT_PATH, introspect=False, follow_name_owner_changes=True), INTERFACE)
+    notifications = dbus.Interface(desktop.get_object('org.freedesktop.Notifications', '/org/freedesktop/Notifications'),
+                                   'org.freedesktop.Notifications')
+
+    def dispatch(url):
+        try:
+            dispatcher = desktop.get_object('com.lomiri.URLDispatcher', '/com/lomiri/URLDispatcher')
+            dbus.Interface(dispatcher, 'com.lomiri.URLDispatcher').DispatchURL(url, '')
+        except dbus.DBusException as e:
+            log('the app did not open: %s' % e.get_dbus_name())
+
+    def vibrate(milliseconds):
+        try:
+            haptics = system.get_object('com.lomiri.hfd', '/com/lomiri/hfd', introspect=False)
+            haptics.vibrate(dbus.Int32(milliseconds), dbus_interface='com.lomiri.hfd.Vibrator', timeout=2)
+        except dbus.DBusException as e:
+            log('no vibration: %s' % e.get_dbus_name())
+
+    session = Session(phone, notifications, Store(), dispatch, vibrate=vibrate, play=play_file)
+    ring_source = [None]
+    refresh_source = [None]
+
+    def on_ring():
+        session.ring()
+        if not session.needs_ring_timer():
+            ring_source[0] = None
+            return False
+        return True
+
+    def sync_timers():
+        if session.needs_ring_timer() and ring_source[0] is None:
+            ring_source[0] = GLib.timeout_add_seconds(RING_SECONDS, on_ring)
+
+    def schedule_refresh():
+        if refresh_source[0] is not None:
+            GLib.source_remove(refresh_source[0])
+        interval = REFRESH_SECONDS if session.calls else IDLE_REFRESH_SECONDS
+        refresh_source[0] = GLib.timeout_add_seconds(interval, on_refresh_timer)
+
+    def do_refresh(*_args):
+        session.refresh()
+        sync_timers()
+        schedule_refresh()
+        return False
+
+    def on_refresh_timer():
+        refresh_source[0] = None
+        session.refresh()
+        sync_timers()
+        schedule_refresh()
+        return False
+
+    def on_action(note, action):
+        session.on_action(note, action)
+        sync_timers()
+        schedule_refresh()
+
+    system.add_signal_receiver(do_refresh, 'Changed', INTERFACE, BUS_NAME, OBJECT_PATH)
+    system.add_signal_receiver(session.on_hanging_up, 'HangingUp', INTERFACE, BUS_NAME, OBJECT_PATH)
+    system.add_signal_receiver(do_refresh, 'NameOwnerChanged', 'org.freedesktop.DBus', arg0=BUS_NAME)
+    desktop.add_signal_receiver(on_action, 'ActionInvoked', 'org.freedesktop.Notifications')
+    do_refresh()
+    log('running')
+    GLib.MainLoop().run()
+    return 0
+
+
+def when_text(moment, now):
+    then, today = datetime.datetime.fromtimestamp(moment), datetime.datetime.fromtimestamp(now)
+    return then.strftime('%H:%M') if then.date() == today.date() else then.strftime('%d.%m %H:%M')
+
+
+def seconds_text(seconds):
+    return '%d:%02d' % (seconds // 60, seconds % 60)
+
+
+KIND_TEXT = {'in': 'Входящий', 'out': 'Исходящий', 'out-none': 'Исходящий, без ответа', 'missed': 'Пропущенный', 'rejected': 'Отклонённый'}
+STATE_INFO = {'sending': 'отправляется', 'sent': 'отправлено', 'failed': 'не отправлено', 'received': ''}
+ERROR_TEXT = {'a call is already up': 'Уже идёт вызов', 'not a phone number': 'Это не номер телефона', 'not a USSD code': 'Это не код USSD',
+              'the modem is not ready': 'Модем ещё не готов', 'no such call': 'Этого вызова уже нет',
+              'no answer from the modem': 'Модем не ответил'}
+
+
+def call_rows(store, now):
+    return [{'number': r['remote'], 'kind': r['kind'], 'when': when_text(r['time'], now),
+             'kindText': KIND_TEXT.get(r['kind'], '') + (', ' + seconds_text(r['seconds']) if r['seconds'] else '')} for r in store.calls()]
+
+
+def thread_rows(store, now):
+    return [{'remote': r['remote'], 'preview': ('Вы: ' if r['outgoing'] else '') + r['body'].replace('\n', ' ')[:80],
+             'when': when_text(r['time'], now), 'unread': r['unread']} for r in store.threads()]
+
+
+def message_rows(store, remote, now):
+    rows = []
+    for r in store.thread(remote):
+        state = STATE_INFO.get(r['state'], '')
+        rows.append({'id': r['id'], 'body': r['body'], 'outgoing': bool(r['outgoing']), 'state': r['state'],
+                     'info': when_text(r['time'], now) + (', ' + state if state else '')})
+    return rows
+
+
+def run_app(arguments):
+    import dbus
+    from dbus.mainloop.pyqt5 import DBusQtMainLoop
+    from PyQt5.QtCore import QObject, QTimer, QUrl, pyqtProperty, pyqtSignal, pyqtSlot
+    from PyQt5.QtGui import QGuiApplication
+    from PyQt5.QtQuick import QQuickView
+    DBusQtMainLoop(set_as_default=True)
+    app = QGuiApplication(sys.argv)
+    app.setApplicationName('titan2-phone')
+    store = Store()
+    bus = dbus.SystemBus()
+    service = dbus.Interface(bus.get_object(BUS_NAME, OBJECT_PATH, introspect=False, follow_name_owner_changes=True), INTERFACE)
+
+    class Bridge(QObject):
+        callsChanged = pyqtSignal()
+        speakerChanged = pyqtSignal()
+        recentChanged = pyqtSignal()
+        threadsChanged = pyqtSignal()
+        messagesChanged = pyqtSignal()
+        notice = pyqtSignal(str, arguments=['text'])
+        ussdAnswer = pyqtSignal(str, arguments=['text'])
+
+        def __init__(self):
+            super().__init__()
+            self.call_list, self.recent_list, self.thread_list, self.message_list = [], [], [], []
+            self.remote = ''
+            self.version = None
+            self.speaker_on = False
+            self.load_store()
+            self.load_calls()
+
+        @pyqtProperty('QVariantList', notify=callsChanged)
+        def calls(self):
+            return self.call_list
+
+        @pyqtProperty(bool, notify=speakerChanged)
+        def speaker(self):
+            return self.speaker_on
+
+        @pyqtProperty('QVariantList', notify=recentChanged)
+        def recent(self):
+            return self.recent_list
+
+        @pyqtProperty('QVariantList', notify=threadsChanged)
+        def threads(self):
+            return self.thread_list
+
+        @pyqtProperty('QVariantList', notify=messagesChanged)
+        def messages(self):
+            return self.message_list
+
+        def failed(self, error):
+            message = error.get_dbus_message() if hasattr(error, 'get_dbus_message') else str(error)
+            self.notice.emit(ERROR_TEXT.get(message, 'Не получилось: ' + message))
+
+        def load_calls(self):
+            service.Calls(reply_handler=self.got_calls, error_handler=lambda e: self.got_calls([]))
+            service.Speaker(reply_handler=self.got_speaker, error_handler=lambda e: self.got_speaker(False))
+
+        def got_speaker(self, on):
+            if bool(on) != self.speaker_on:
+                self.speaker_on = bool(on)
+                self.speakerChanged.emit()
+
+        def got_calls(self, calls):
+            self.call_list = [{'id': int(c[0]), 'state': str(c[1]), 'number': str(c[2]) or HIDDEN_NUMBER, 'incoming': bool(c[3]),
+                               'stateText': STATE_TEXT.get(str(c[1]), 'Вызов')} for c in calls]
+            self.callsChanged.emit()
+
+        def load_store(self):
+            now = time.time()
+            self.recent_list = call_rows(store, now)
+            self.thread_list = thread_rows(store, now)
+            if self.remote:
+                store.mark_read(self.remote)
+                self.message_list = message_rows(store, self.remote, now)
+                self.messagesChanged.emit()
+            self.recentChanged.emit()
+            self.threadsChanged.emit()
+            self.version = store.version()
+
+        def watch_store(self):
+            if store.version() != self.version:
+                self.load_store()
+
+        @pyqtSlot(str)
+        def dial(self, number):
+            service.Dial(number, reply_handler=lambda: None, error_handler=self.failed)
+
+        @pyqtSlot(int)
+        def answer(self, call):
+            service.Answer(dbus.UInt32(call), reply_handler=lambda: None, error_handler=self.failed)
+
+        @pyqtSlot(int)
+        def hangup(self, call):
+            service.Hangup(dbus.UInt32(call), reply_handler=lambda: None, error_handler=self.failed)
+
+        @pyqtSlot(bool)
+        def setSpeaker(self, on):
+            service.SetSpeaker(on, reply_handler=lambda: None, error_handler=self.failed)
+
+        @pyqtSlot(str)
+        def ussd(self, code):
+            service.Ussd(code, reply_handler=lambda text: self.ussdAnswer.emit(str(text)), timeout=60,
+                         error_handler=lambda e: self.ussdAnswer.emit('Ответа нет'))
+
+        @pyqtSlot(str)
+        def openThread(self, remote):
+            self.remote = remote
+            self.load_store()
+
+        @pyqtSlot()
+        def closeThread(self):
+            self.remote = ''
+            self.message_list = []
+            self.messagesChanged.emit()
+
+        @pyqtSlot(str, str)
+        def send(self, number, text):
+            message = store.add_outgoing(number, text)
+            self.load_store()
+
+            def finished(state, error=None):
+                store.set_state(message, state)
+                self.load_store()
+                if error is not None:
+                    self.failed(error)
+            service.SendMessage(number, text, reply_handler=lambda: finished('sent'), timeout=400,
+                                error_handler=lambda e: finished('failed', e))
+
+    bridge = Bridge()
+    bus.add_signal_receiver(bridge.load_calls, 'Changed', INTERFACE, BUS_NAME, OBJECT_PATH)
+    watch = QTimer()
+    watch.timeout.connect(bridge.watch_store)
+    watch.start(1500)
+    view = QQuickView()
+    view.setResizeMode(QQuickView.SizeRootObjectToView)
+    context = view.rootContext()
+    context.setContextProperty('phone', bridge)
+    context.setContextProperty('startOnMessages', '--messages' in arguments)
+    view.setSource(QUrl.fromLocalFile(QML))
+    if view.status() == QQuickView.Error:
+        for problem in view.errors():
+            log(problem.toString())
+        return 1
+    view.show()
+    if '--shot' in arguments:       # for checking the page with no screen in reach
+        path = arguments[arguments.index('--shot') + 1]
+        QTimer.singleShot(4000, lambda: (view.grabWindow().save(path), app.quit()))
+    return app.exec_()
+
+
+def main(arguments):
+    return run_session() if '--session' in arguments else run_app(arguments)
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))

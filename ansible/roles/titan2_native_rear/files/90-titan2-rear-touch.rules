@@ -1,0 +1,2 @@
+# Keep rear touchscreen taps separate from Lomiri's front display libinput seat.
+SUBSYSTEM=="input", ATTRS{name}=="titan2-rear-touch", ENV{LIBINPUT_IGNORE_DEVICE}="1"

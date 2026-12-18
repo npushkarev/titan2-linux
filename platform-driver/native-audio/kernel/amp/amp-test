@@ -1,0 +1,102 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: GPL-2.0-only
+"""Tries the speaker by hand, one step at a time. It sets mixers and plays a tone, and writes nothing else. The module's
+files say what state the chip is in; this does not look.
+
+  amp-test i2s-on | i2s-off          I2S with the amp left out: 'I2S_OUT4_Mux' gives the path an end of its own
+  amp-test speaker-on | speaker-off  stock's route for media to the speaker, and the amp's MUSIC scene
+  amp-test tone [dBFS] [seconds]     a 1 kHz tone on Playback_1, whose route must be on. Defaults: -30 dBFS, 1 s
+  amp-test loop [dBFS] [seconds]     the same tone, recording what the amp's data out sends back on I2SIN4 meanwhile"""
+import math
+import struct
+import subprocess
+import sys
+import time
+import wave
+
+# Stock's audio_device.xml: PLAYBACK1_TO_I2S1 and I2S1_HD_ON. Playback_1 is the first front end, so device 0.
+ROUTE_ON = (('I2SOUT4_CH1 DL0_CH1', '1'), ('I2SOUT4_CH2 DL0_CH2', '1'), ('I2SOUT4_HD_Mux', 'Low_Jitter'))
+ROUTE_OFF = (('I2SOUT4_CH1 DL0_CH1', '0'), ('I2SOUT4_CH2 DL0_CH2', '0'), ('I2SOUT4_HD_Mux', 'Normal'))
+DUMMY_ON = (('I2S_OUT4_Mux', 'Dummy_Widget'),)
+DUMMY_OFF = (('I2S_OUT4_Mux', 'Normal'),)
+# Stock's audio_frsm_params.xml, scene MUSIC and scene IDLE, without its volume of 1023: the amp keeps what it has.
+AMP_ON = (('SPK1 FSAMP Scene', 'MUSIC'), ('SPK1 FSAMP DAC_Port Switch', '1'))
+AMP_OFF = (('SPK1 FSAMP DAC_Port Switch', '0'),)
+# Stock's I2S2_TO_CAPTURE2. Capture_2, whose memif is UL1, is the fifteenth front end, so device 14.
+BACK_ON = (('UL1_CH1 I2SIN4_CH1', '1'), ('UL1_CH2 I2SIN4_CH2', '1'))
+BACK_OFF = (('UL1_CH1 I2SIN4_CH1', '0'), ('UL1_CH2 I2SIN4_CH2', '0'))
+PCM = 'hw:0,0'
+BACK_PCM = 'hw:0,14'
+TONE = '/run/amp-test-tone.wav'
+BACK = '/run/amp-test-back.wav'
+RATE = 48000
+MAX_SECONDS = 5
+
+
+def mixers(controls):
+    """One amixer for each: with -s it sets ignore_error, so a wrong name or value gives no message and exit 0."""
+    failed = 0
+    for name, value in controls:
+        done = subprocess.run(['amixer', '-q', '-c0', 'cset', "name='%s'" % name, value],
+                              text=True, capture_output=True)
+        if done.returncode:
+            print('a mixer setting failed: %s = %s: %s' % (name, value, done.stderr.strip()))
+            failed = 1
+    return failed
+
+
+def tone(level_db, seconds):
+    if level_db > -6 or not 0 < seconds <= MAX_SECONDS:
+        sys.exit('refused: at most -6 dBFS and %d s' % MAX_SECONDS)
+    peak = 32767 * 10 ** (level_db / 20)
+    frames = bytearray()
+    for i in range(int(RATE * seconds)):
+        # Soft edges, so that the first thing the speaker gets is not a step.
+        edge = min(1, i / 480, (RATE * seconds - i) / 480)
+        sample = int(peak * edge * math.sin(2 * math.pi * 1000 * i / RATE))
+        frames += struct.pack('<hh', sample, sample)
+    with wave.open(TONE, 'wb') as out:
+        out.setnchannels(2)
+        out.setsampwidth(2)
+        out.setframerate(RATE)
+        out.writeframes(bytes(frames))
+    return subprocess.run(['aplay', '-q', '-D', PCM, TONE]).returncode
+
+
+def loop(level_db, seconds):
+    mixers(BACK_ON)
+    # Shorter than the tone: I2SIN4 is the slave of I2SOUT4 (etdm-in-sync in the device tree), so its clock ends with
+    # the tone, and a recording still short of its length would sit until ALSA's 10 s timeout and end in an I/O error.
+    recording = subprocess.Popen(['arecord', '-q', '-D', BACK_PCM, '-f', 'S16_LE', '-c', '2', '-r', str(RATE),
+                                  '-s', str(int(RATE * seconds / 2)), BACK])
+    time.sleep(0.2)
+    played = tone(level_db, seconds)
+    recording.wait()
+    mixers(BACK_OFF)
+    with wave.open(BACK) as back:
+        frames = back.readframes(back.getnframes())
+    samples = struct.unpack('<%dh' % (len(frames) // 2), frames)
+    print('peaks in what came back: left %d, right %d of 32767' % (max(map(abs, samples[0::2]), default=0),
+                                                                   max(map(abs, samples[1::2]), default=0)))
+    return played
+
+
+def main():
+    args = sys.argv[1:]
+    command = args[0] if args else ''
+    if command == 'i2s-on':
+        return mixers(ROUTE_ON + DUMMY_ON)
+    if command == 'i2s-off':
+        return mixers(DUMMY_OFF + ROUTE_OFF)
+    if command == 'speaker-on':
+        return mixers(ROUTE_ON + AMP_ON)
+    if command == 'speaker-off':
+        return mixers(AMP_OFF + ROUTE_OFF)
+    if command in ('tone', 'loop'):
+        return (tone if command == 'tone' else loop)(float(args[1]) if len(args) > 1 else -30,
+                                                     float(args[2]) if len(args) > 2 else 1)
+    sys.exit(__doc__)
+
+
+if __name__ == '__main__':
+    sys.exit(main())

@@ -1,0 +1,106 @@
+---
+# NetworkManager runs the Wi-Fi station, so that Lomiri's indicator and System Settings can join networks. The owner
+# said yes to this on 2026-11-07. The packaged units stay masked (Codex's hold), and NetworkManager manages wlan0
+# only. titan2-modem-ofono answers in NetworkManager's place only while the real one neither
+# runs nor starts at boot, so it is stopped while NetworkManager takes the name and started again after.
+- name: Refuse before Wi-Fi is on
+  ansible.builtin.raw: test -e /sys/class/net/wlan0 && dpkg-query -W network-manager >/dev/null && echo READY
+  register: native_conn_nm_ready
+  changed_when: false
+  failed_when: "'READY' not in native_conn_nm_ready.stdout"
+- name: Read the default route before
+  ansible.builtin.raw: ip -4 route show default | awk '{ for (i = 1; i < NF; i++) if ($i == "dev") print $(i + 1) }' | sort -u | tr '\n' ' '
+  register: native_conn_route_before
+  changed_when: false
+- name: Remove the first name of the configuration file
+  ansible.builtin.file:
+    path: /etc/NetworkManager/conf.d/99-titan2-wifi-only.conf
+    state: absent
+- name: Install the modem's oFono service that steps aside for NetworkManager
+  ansible.builtin.copy:
+    src: "{{ native_repo_root }}/platform-driver/native-modem/owner/titan2-modem-ofono"
+    dest: /usr/local/libexec/titan2-native/titan2-modem-ofono
+    mode: '0700'
+- name: Install the unit
+  ansible.builtin.copy:
+    src: titan2-native-networkmanager.service
+    dest: /etc/systemd/system/titan2-native-networkmanager.service
+    mode: '0644'
+- name: Let apt use the USB console's proxy only while it exists
+  ansible.builtin.copy:
+    src: "{{ item.src }}"
+    dest: "{{ item.dest }}"
+    mode: "{{ item.mode }}"
+  loop:
+    - { src: apt-proxy-detect, dest: /usr/local/libexec/titan2-native/apt-proxy-detect, mode: '0755' }
+    - { src: 90-titan2-apt-proxy, dest: /etc/apt/apt.conf.d/90-titan2-apt-proxy, mode: '0644' }
+  loop_control:
+    label: "{{ item.dest }}"
+- name: Remove the fixed proxy settings that made apt fail without the cable session
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: absent
+  loop:
+    - /etc/apt/apt.conf.d/90titan2-console-proxy
+    - /etc/apt/apt.conf.d/99-titan2-native-console-proxy
+- name: Offer the same SSH service on the Wi-Fi address (the owner's choice, 2026-11-19)
+  ansible.builtin.copy:
+    src: "{{ item.src }}"
+    dest: "{{ item.dest }}"
+    mode: "{{ item.mode }}"
+  loop:
+    - { src: wifi-ssh, dest: /usr/local/libexec/titan2-native/wifi-ssh, mode: '0755' }
+    - { src: titan2-wifi-ssh.service, dest: /etc/systemd/system/titan2-wifi-ssh.service, mode: '0644' }
+  loop_control:
+    label: "{{ item.dest }}"
+  tags: [wifi-ssh-only]
+- name: Start it now and with every boot
+  ansible.builtin.raw: systemctl daemon-reload && systemctl enable titan2-wifi-ssh.service && systemctl restart titan2-wifi-ssh.service
+  changed_when: true
+  tags: [wifi-ssh-only]
+- name: Let the session user manage the network, so that the Wi-Fi password dialog can appear
+  ansible.builtin.copy:
+    src: 49-titan2-network.rules
+    dest: /etc/polkit-1/rules.d/49-titan2-network.rules
+    mode: '0644'
+- name: Hand the bus name over and start NetworkManager, and undo it all if anything looks wrong
+  block:
+    - name: Let NetworkManager manage wlan0 only
+      ansible.builtin.copy:
+        src: 99-titan2-networkmanager.conf
+        dest: /etc/NetworkManager/conf.d/99-titan2-networkmanager.conf
+        mode: '0644'
+    - name: Stop the oFono service, start NetworkManager with the name, and start the oFono service after it
+      ansible.builtin.raw: |
+        set -e
+        systemctl daemon-reload
+        systemctl stop titan2-modem-ofono.service
+        systemctl restart titan2-native-networkmanager.service
+        systemctl start titan2-modem-ofono.service
+        sleep 5
+        nmcli -t -f DEVICE,TYPE,STATE device status
+      register: native_conn_nm
+      changed_when: true
+    - name: Read the default route after
+      ansible.builtin.raw: ip -4 route show default | awk '{ for (i = 1; i < NF; i++) if ($i == "dev") print $(i + 1) }' | sort -u | tr '\n' ' '
+      register: native_conn_route_after
+      changed_when: false
+    - name: Show the devices and the routes
+      ansible.builtin.debug:
+        msg: "{{ native_conn_nm.stdout_lines + ['default route before: ' + native_conn_route_before.stdout, 'default route after: ' + native_conn_route_after.stdout] }}"
+    - name: Refuse any managed device but wlan0, or a changed mobile data route
+      ansible.builtin.assert:
+        that:
+          - native_conn_nm.stdout_lines | reject('match', '^wlan0:') | reject('search', ':unmanaged$') | list | length == 0
+          - native_conn_nm.stdout_lines | select('match', '^wlan0:wifi:') | reject('search', ':unmanaged$') | list | length == 1
+          - native_conn_route_after.stdout | trim == native_conn_route_before.stdout | trim
+  rescue:
+    - name: Stop NetworkManager and give the bus name back to the oFono service
+      ansible.builtin.raw: |
+        systemctl stop titan2-native-networkmanager.service
+        rm -f /etc/NetworkManager/conf.d/99-titan2-networkmanager.conf
+        systemctl restart titan2-modem-ofono.service
+      changed_when: true
+    - name: Say why
+      ansible.builtin.fail:
+        msg: NetworkManager did not come up as expected, so it was stopped and the oFono service answers in its place again.

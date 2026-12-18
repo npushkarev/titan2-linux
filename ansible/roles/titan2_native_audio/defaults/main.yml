@@ -1,0 +1,9 @@
+---
+native_dev_root: /var/lib/titan2-native-dev
+native_kernel_root: "{{ native_dev_root }}/{{ native_expected_release }}"
+native_repo_root: "{{ playbook_dir }}/../.."
+# The built modules are not in Git. platform-driver/native-audio/README.md says how to make them.
+native_audio_dir: "{{ lookup('env', 'HOME') }}/.cache/titan2-native/audio"
+native_audio_modules_sha256: 3befcfd0f6369967c5df6c1d5d9f06c34ab7b1e71041e231281a1f4c1ae1efd3
+# Stock's vendor/firmware/frsm-spk1.bin, which is not in Git either: it goes in native_audio_dir next to the modules.
+native_audio_amp_parameters_sha256: 0a15dae1890e08a2948e691b4c4567555267cfa88c4bb340eafb4418335b4f81

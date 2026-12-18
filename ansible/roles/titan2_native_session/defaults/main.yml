@@ -1,0 +1,67 @@
+---
+native_dev_root: /var/lib/titan2-native-dev
+native_kernel_root: "{{ native_dev_root }}/{{ native_expected_release }}"
+native_sdk_dir: "{{ native_kernel_root }}/sdk"
+native_repo_root: "{{ playbook_dir }}/../.."
+native_builder_image: telefon-native-arm64-kernel-builder:20261107-r4
+native_tools_dir: "{{ lookup('env', 'HOME') }}/.cache/titan2-native/tools"
+native_build_dir: "{{ lookup('env', 'HOME') }}/.cache/titan2-native/{{ native_expected_release }}"
+# What the screen shows after boot: lomiri, or terminal for a shell in Weston.
+native_session_screen: lomiri
+# The account of the on-screen terminal.
+native_session_terminal_user: t2-lomiri
+# Each module is built on the build host from these local directories, in this order.
+native_session_modules:
+  - name: titan2-side-key-driver
+    sources:
+      - platform-driver/native-titan2-side-key-linux72/r71-key-tab/source/
+      - platform-driver/native-titan2-side-key-linux72/candidate/side-key-core.c
+  - name: titan2-supplier-stub
+    sources:
+      - platform-driver/native-keyboard-dev/supplier-stub/
+  - name: titan2-i2c6-dev
+    sources:
+      - platform-driver/native-keyboard-dev/i2c6/
+  - name: titan2-keyboard-dev
+    sources:
+      - platform-driver/native-keyboard-dev/keyboard/
+  - name: titan2-i2c-dev
+    sources:
+      - platform-driver/native-keyboard-dev/i2c/
+  - name: titan2-gauge-dev
+    sources:
+      - platform-driver/native-keyboard-dev/fuel-gauge/gauge/
+  - name: titan2-trackpad-dev
+    sources:
+      - platform-driver/native-keyboard-dev/trackpad/module/
+  - name: titan2-touch-rail
+    sources:
+      - platform-driver/native-keyboard-dev/touch-rail/
+  - name: rmi_core
+    sources:
+      - platform-driver/native-keyboard-dev/front-touch/rmi/
+  - name: titan2-rmi-i2c
+    sources:
+      - platform-driver/native-keyboard-dev/front-touch/rmi/
+  - name: titan2-lk-kms
+    sources:
+      - platform-driver/native-lk-display/Makefile
+      - platform-driver/native-lk-display/titan2-lk-kms.c
+  - name: titan2-power-key
+    sources:
+      - platform-driver/native-power-key/
+  - name: gpio_keys
+    sources:
+      - platform-driver/native-keyboard-dev/volume-keys/
+  - name: titan2-screen-test
+    sources:
+      - platform-driver/native-screen-power/test-module/Makefile
+      - platform-driver/native-screen-power/test-module/titan2-screen-test.c
+  - name: titan2-gpu
+    sources:
+      - platform-driver/native-gpu/module/
+# The GPU firmware and Mesa are not in Git. platform-driver/native-gpu/README.md says where they
+# come from. Only these exact files are installed.
+native_gpu_dir: "{{ lookup('env', 'HOME') }}/.cache/titan2-native/gpu"
+native_gpu_firmware_sha256: 98ef32f43f05d03711580fb78f44a5b24dcd1f8a2f3ab09a25410fb3d39d7e1d
+native_gpu_mesa_sha256: 67b128a5d6586caaf5061e0112ea718616fcc326e2cb82af3d0b32984e3374cc

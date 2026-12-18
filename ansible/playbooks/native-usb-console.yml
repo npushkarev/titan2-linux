@@ -1,0 +1,66 @@
+---
+# Put a fixed rescue menu on /dev/ttyGS0 and start it with the boot target. It needs no new kernel.
+# It is linked for this kernel's boot target and for titan2-native.target, the boot target from R89
+# on. An older kernel ignores the second link. Read it from the Mac with
+# ansible/bin/titan2-native-acm-menu. A getty for real logins needs an account with a password,
+# which is a separate decision: every known account is locked.
+- name: Install the USB serial rescue menu
+  hosts: native_ram
+  gather_facts: false
+  become: false
+  any_errors_fatal: true
+  vars:
+    ansible_ssh_retries: 0
+    ansible_ssh_use_tty: false
+    native_console_files: "{{ playbook_dir }}/../roles/titan2_native_session/files"
+  tasks:
+    - name: Refuse any other device
+      ansible.builtin.assert:
+        that:
+          - native_expected_serial is match('^TITAN2[0-9A-Za-z]+$')
+          - native_identity_command is string
+    - name: Check device identity
+      ansible.builtin.raw: "{{ native_identity_command }}"
+      register: native_console_identity
+      changed_when: false
+      failed_when: >-
+        native_console_identity.rc != 0 or
+        'NATIVE_RAM_SSH_IDENTITY_OK' not in native_console_identity.stdout
+    - name: Read the boot target of this kernel
+      ansible.builtin.raw: >-
+        t=$(tr '\0' '\n' < /proc/1/cmdline | sed -n 's/^--unit=//p');
+        echo "${t:-titan2-native.target}"
+      register: native_console_target
+      changed_when: false
+      failed_when: native_console_target.stdout | trim is not match('^(native-r[0-9]+|titan2-native)\.target$')
+    - name: Refuse when the older getty unit holds the port
+      ansible.builtin.raw: "! systemctl -q is-active serial-getty@ttyGS0.service"
+      changed_when: false
+    - name: Create the directories
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        mode: '0755'
+      loop:
+        - /usr/local/libexec/titan2-native
+        - /etc/systemd/system/{{ native_console_target.stdout | trim }}.wants
+        - /etc/systemd/system/titan2-native.target.wants
+    - name: Install the menu
+      ansible.builtin.copy:
+        src: "{{ native_console_files }}/usb-console"
+        dest: /usr/local/libexec/titan2-native/usb-console
+        mode: '0755'
+    - name: Install the unit
+      ansible.builtin.copy:
+        src: "{{ native_console_files }}/titan2-native-usb-console.service"
+        dest: /etc/systemd/system/titan2-native-usb-console.service
+        mode: '0644'
+    - name: Start it with the boot target
+      ansible.builtin.file:
+        src: /etc/systemd/system/titan2-native-usb-console.service
+        dest: /etc/systemd/system/{{ item }}.wants/titan2-native-usb-console.service
+        state: link
+      loop: "{{ [native_console_target.stdout | trim, 'titan2-native.target'] | unique }}"
+    - name: Start it now
+      ansible.builtin.raw: systemctl daemon-reload && systemctl start titan2-native-usb-console.service && systemctl is-active titan2-native-usb-console.service
+      changed_when: true

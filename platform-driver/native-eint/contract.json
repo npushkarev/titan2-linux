@@ -1,0 +1,45 @@
+{
+  "format": "native-eint-contract-v1",
+  "source": {
+    "repository": "https://github.com/MT6878-Mainline/linux",
+    "commit": "12f2e9f040d0049f3f5ce5a7e53bf5ef27b46422",
+    "input_sha256": {
+      "drivers/pinctrl/mediatek/mtk-eint.c": "8a77022a4971f625d869cf94e72849caeac0f6bfe87c7d18fca4a5092602bc9c",
+      "drivers/pinctrl/mediatek/mtk-eint.h": "481a3cf46f0d0f09e3e2116c2d80ffe4fd62d1b1d41b9ec815f4156809b24cb4",
+      "drivers/pinctrl/mediatek/pinctrl-mtk-common-v2.c": "f8615055a2df94dd69e57c8dc7e1be59ab7cceddd50163f6de0c5a239a1565e4",
+      "drivers/pinctrl/mediatek/pinctrl-mtk-common-v2.h": "8691ca4ef77adbb488f1388562c4930affc911778a65933eb9549a92f8086ff4",
+      "drivers/pinctrl/mediatek/pinctrl-mtk-mt6878.h": "1d9a02beb58c9a14f875e5cd16851d016212d99796fbf8cb7c0b501c7e691dc7",
+      "drivers/pinctrl/mediatek/pinctrl-mt6878.c": "8beb519a354ae2c20f9a805117f23dc428fff97ccb9a6e199cc032574581aa39",
+      "drivers/pinctrl/mediatek/pinctrl-mtk-mt8196.h": "b22b3d6434c4dae4e268da1eb95651e874a5e3447250a6a7bcf65f38cd5d71dc",
+      "drivers/pinctrl/mediatek/pinctrl-mt8196.c": "48282cccd3d3e12d11d33a840eb847d4907adb88e4b0f3d35a66f22567510e55"
+    },
+    "source_directory": "platform-driver/.cache/native-case-sensitive/src"
+  },
+  "candidate": {
+    "patch": "platform-driver/native-eint/driver.patch",
+    "patch_sha256": "e20df151e2d73327ddd78804efcb57bc5d47d8f0d0f78fed220ef4a709dc4a20",
+    "artifacts_sha256": {
+      "platform-driver/native-eint/mtk-eint-map.h": "b16891788669b73c65d8a761bea36024e9c4381638bc4248f512d96bc3c0f572",
+      "platform-driver/native-eint/tests/test_eint_map.c": "cad2b5ac5700ae9c6af79984c6054b95b849d747fd873e4317a1c9d26bb6731c",
+      "platform-driver/native-eint/tests/mt6878-map-fixture.h": "ccd4d909cbe99a20a93389802cd02d6d3e2ea17a36ca77757e90f6058240b34b",
+      "platform-driver/native-eint/tests/mt8196-map-fixture.h": "1b6b808cbfb9672fde70ac5819d9d24e0bc906a92bd0a73aff243f95e3c216b8",
+      "platform-driver/native-eint/tests/run.sh": "3e9ab8eba3288295f5e018523cc77f4dd5e5b1381c4d3bd0dd5c165195612762",
+      "platform-driver/native-eint/README.md": "e071aa709a354d1fabd6e74b4a1a3900993c2f0cd6703412aeeda639ca83b479"
+    }
+  },
+  "tests": {
+    "command": "platform-driver/native-eint/tests/run.sh",
+    "compiler": "cc -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-omit-frame-pointer",
+    "result": "passed: EINT map tests passed",
+    "patch_apply_check": "passed against pinned source commit",
+    "kernel_arm_build": "passed: six affected AArch64 REL objects in composed pinctrl/EINT candidate, zero compiler diagnostics",
+    "phone_test": "not run; no phone changes",
+    "kernel_arm_report": ".cache/native-pinctrl-combined/arm64-objects.json",
+    "probe_faults": "passed: 13 tests of actual composed EINT probe, including all four of_iomap NULL faults; ASAN and UBSAN",
+    "kernel_full_link": "PASS: full generic native r2 vmlinux/Image and selected modules linked; 4873 GCC config symbols matched; not Titan 2 boot acceptance",
+    "kernel_full_report": ".cache/native-case-sensitive/combined-build-report.json"
+  },
+  "activation_allowed": false,
+  "kernel_linked_with_patch": true,
+  "hardware_acceptance": false
+}

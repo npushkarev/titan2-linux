@@ -1,0 +1,11 @@
+[Unit]
+Description=Load Bluetooth RFCOMM and BNEP protocol modules for Titan 2
+DefaultDependencies=no
+After=titan2-native-connectivity.service titan2-native-bluetooth.service
+Before=titan2-native-bluetoothd.service
+ConditionPathIsDirectory=/sys/module/bluetooth
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/libexec/titan2-native/titan2-bt-profiles-load

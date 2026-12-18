@@ -1,0 +1,59 @@
+---
+# Wi-Fi from boot. titan2-native-connectivity.service loads the modules and switches Wi-Fi on once per boot, behind a
+# pending file that makes the next boot skip it if this one hangs. NetworkManager starts with the boot and joins the
+# saved networks; with its unit linked, titan2-modem-ofono no longer answers in its place.
+- name: Refuse before NetworkManager is set up
+  ansible.builtin.raw: test -f /etc/NetworkManager/conf.d/99-titan2-networkmanager.conf && echo READY
+  register: native_conn_boot_ready
+  changed_when: false
+  failed_when: "'READY' not in native_conn_boot_ready.stdout"
+- name: Read the boot target of this kernel
+  ansible.builtin.raw: >-
+    t=$(tr '\0' '\n' < /proc/1/cmdline | sed -n 's/^--unit=//p');
+    echo "${t:-titan2-native.target}"
+  register: native_conn_target
+  changed_when: false
+  failed_when: native_conn_target.stdout | trim is not match('^(native-r[0-9]+|titan2-native)\.target$')
+- name: Install the boot and shutdown programs
+  ansible.builtin.copy:
+    src: "{{ item }}"
+    dest: /usr/local/libexec/titan2-native/{{ item }}
+    mode: '0700'
+  loop:
+    - connectivity-load
+    - connectivity-stop
+  tags: [boot-scripts]
+- name: Install the units
+  ansible.builtin.copy:
+    src: "{{ item }}"
+    dest: /etc/systemd/system/{{ item }}
+    mode: '0644'
+  loop:
+    - titan2-native-connectivity.service
+    - titan2-native-networkmanager.service
+- name: Create the directories
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    mode: '0755'
+  loop: "{{ ['/etc/systemd/system/wpa_supplicant.service.d'] + ([native_conn_target.stdout | trim, 'titan2-native.target'] | unique | map('regex_replace', '^(.*)$', '/etc/systemd/system/\\1.wants') | list) }}"
+- name: Keep wpa_supplicant out of sysinit.target when NetworkManager starts it at boot
+  ansible.builtin.copy:
+    src: wpa_supplicant-titan2.conf
+    dest: /etc/systemd/system/wpa_supplicant.service.d/titan2.conf
+    mode: '0644'
+- name: Start the units with the boot targets
+  ansible.builtin.file:
+    src: /etc/systemd/system/{{ item.1 }}
+    dest: /etc/systemd/system/{{ item.0 }}.wants/{{ item.1 }}
+    state: link
+  loop: "{{ [native_conn_target.stdout | trim, 'titan2-native.target'] | unique | product(['titan2-native-connectivity.service', 'titan2-native-networkmanager.service']) | list }}"
+  loop_control:
+    label: "{{ item.0 }} wants {{ item.1 }}"
+- name: Reload systemd
+  ansible.builtin.raw: systemctl daemon-reload
+  changed_when: true
+  tags: [boot-scripts]
+- name: Say when it takes effect
+  ansible.builtin.debug:
+    msg: Wi-Fi comes up by itself from the next boot. A boot that hangs in connectivity-load makes the next one skip it.

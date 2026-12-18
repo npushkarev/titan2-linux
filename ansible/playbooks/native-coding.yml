@@ -1,0 +1,98 @@
+---
+- name: Prepare compiler tools in the current primary native Ubuntu session
+  hosts: native_ram
+  gather_facts: false
+  become: false
+  vars:
+    native_coding_apply: false
+  tasks:
+    - name: Require a reviewed current native inventory
+      ansible.builtin.assert:
+        that:
+          - native_identity_command is defined
+          - native_expected_serial is defined
+          - native_identity_command | length > 100
+          - native_expected_serial | length > 0
+        fail_msg: Use the reviewed native SSH inventory; this playbook does not bootstrap a device.
+
+    - name: Verify serial, current boot, kernel configuration and PID1
+      ansible.builtin.raw: "{{ native_identity_command }}"
+      changed_when: false
+      check_mode: false
+
+    - name: Require the primary ARM64 Ubuntu RAM system and sufficient space
+      ansible.builtin.command:
+        argv:
+          - /usr/bin/python3
+          - -c
+          - |
+            import json, os, platform
+            assert os.getuid() == 0 and platform.machine() == 'aarch64'
+            assert open('/proc/1/comm').read().strip() == 'systemd'
+            assert os.stat('/proc/self/ns/mnt').st_ino == os.stat('/proc/1/ns/mnt').st_ino
+            fields = dict(line.rstrip().split('=', 1) for line in open('/etc/os-release') if '=' in line)
+            assert fields.get('ID', '').strip('"') == 'ubuntu'
+            assert fields.get('VERSION_ID', '').strip('"') == '24.04'
+            mounts = [line.split() for line in open('/proc/mounts')]
+            assert any(row[1] == '/' and row[2] == 'tmpfs' for row in mounts)
+            space = os.statvfs('/')
+            available = space.f_bavail * space.f_frsize
+            assert available >= 384 * 1024 * 1024, 'At least 384 MiB free RAM-root space is required'
+            print(json.dumps({'root': 'tmpfs', 'free_bytes': available, 'compiler_target': 'aarch64-linux-gnu'}))
+      changed_when: false
+      check_mode: false
+
+    - name: Simulate the minimal compiler installation without upgrades or removals
+      ansible.builtin.command:
+        argv:
+          - /usr/bin/apt-get
+          - --simulate
+          - --no-upgrade
+          - --no-remove
+          - --no-install-recommends
+          - -o
+          - Acquire::Retries=0
+          - -o
+          - DPkg::Lock::Timeout=5
+          - install
+          - gcc
+          - make
+          - libc6-dev
+      environment:
+        LC_ALL: C
+      register: native_coding_plan
+      changed_when: false
+      check_mode: false
+      failed_when: >-
+        native_coding_plan.rc != 0 or
+        '0 upgraded,' not in native_coding_plan.stdout or
+        '0 to remove' not in native_coding_plan.stdout
+
+    - name: Install tools only when explicitly requested, checking identity again
+      ansible.builtin.shell: |
+        {{ native_identity_command }}
+        exec /usr/bin/apt-get --assume-yes --no-upgrade --no-remove --no-install-recommends \
+          -o Acquire::Retries=0 -o DPkg::Lock::Timeout=5 install gcc make libc6-dev
+      args:
+        executable: /bin/sh
+      environment:
+        LC_ALL: C
+        DEBIAN_FRONTEND: noninteractive
+        NEEDRESTART_MODE: l
+      async: 600
+      poll: 5
+      register: native_coding_install
+      changed_when: "'0 newly installed' not in native_coding_install.stdout"
+      when: native_coding_apply | bool and not ansible_check_mode
+
+    - name: Verify the native compiler and package consistency
+      ansible.builtin.shell: |
+        {{ native_identity_command }}
+        test "$(/usr/bin/gcc -dumpmachine)" = aarch64-linux-gnu
+        /usr/bin/gcc --version | /usr/libexec/busybox head -n 1
+        /usr/bin/make --version | /usr/libexec/busybox head -n 1
+        test -z "$(/usr/bin/dpkg --audit)"
+      args:
+        executable: /bin/sh
+      changed_when: false
+      when: native_coding_apply | bool and not ansible_check_mode

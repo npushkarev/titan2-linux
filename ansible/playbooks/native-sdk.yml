@@ -1,0 +1,125 @@
+---
+# Put the kernel SDK matching the running native boot on the phone and check it by
+# compiling one module. Nothing is loaded. The archive comes from the kernel build:
+#   ansible-playbook -i INVENTORY ansible/playbooks/native-sdk.yml \
+#     -e native_sdk_archive=/absolute/path/to/sdk.tar.gz
+- name: Install the SDK for the running native kernel
+  hosts: native_ram
+  gather_facts: false
+  become: false
+  any_errors_fatal: true
+  vars:
+    ansible_ssh_retries: 0
+    ansible_ssh_use_tty: false
+    native_dev_root: /var/lib/titan2-native-dev
+    native_kernel_root: "{{ native_dev_root }}/{{ native_expected_release }}"
+    native_sdk_dir: "{{ native_kernel_root }}/sdk"
+    native_smoke_dir: "{{ native_kernel_root }}/smoke"
+    # /run is a small tmpfs, and the upload lands in the remote temporary directory first.
+    ansible_remote_tmp: "{{ native_dev_root }}/ansible-tmp"
+  tasks:
+    - name: Refuse any other device or a missing archive
+      ansible.builtin.assert:
+        that:
+          - native_expected_serial is match('^TITAN2[0-9A-Za-z]+$')
+          - native_identity_command is string
+          - native_sdk_archive is defined
+    - name: Check device identity
+      ansible.builtin.raw: "{{ native_identity_command }}"
+      register: native_identity_result
+      changed_when: false
+      failed_when: >-
+        native_identity_result.rc != 0 or
+        'NATIVE_RAM_SSH_IDENTITY_OK' not in native_identity_result.stdout
+    - name: Read the SDK kernel release if one is installed
+      ansible.builtin.raw: "cat {{ native_sdk_dir | quote }}/include/config/kernel.release 2>/dev/null || true"
+      register: native_sdk_release
+      changed_when: false
+    - name: Install the SDK
+      when: (native_sdk_release.stdout | trim) != native_expected_release
+      block:
+        - name: Remove any interrupted extraction
+          ansible.builtin.file:
+            path: "{{ item }}"
+            state: absent
+          loop:
+            - "{{ native_sdk_dir }}"
+            - "{{ native_sdk_dir }}.partial"
+        - name: Create the kernel directories
+          ansible.builtin.file:
+            path: "{{ item }}"
+            state: directory
+            mode: '0700'
+          loop:
+            - "{{ native_kernel_root }}"
+            - "{{ native_sdk_dir }}.partial"
+        - name: Upload the archive
+          ansible.builtin.copy:
+            src: "{{ native_sdk_archive }}"
+            dest: "{{ native_kernel_root }}/sdk.tar.gz"
+            mode: '0400'
+        - name: Extract the archive
+          ansible.builtin.command:
+            argv: [tar, -xzf, "{{ native_kernel_root }}/sdk.tar.gz", -C, "{{ native_sdk_dir }}.partial", --no-same-owner]
+          changed_when: true
+        - name: Put the complete SDK in place
+          ansible.builtin.command:
+            argv: [mv, "{{ native_sdk_dir }}.partial", "{{ native_sdk_dir }}"]
+          changed_when: true
+        - name: Remove the uploaded archive
+          ansible.builtin.file:
+            path: "{{ native_kernel_root }}/sdk.tar.gz"
+            state: absent
+    - name: Confirm the SDK matches the running kernel
+      ansible.builtin.raw: cat {{ native_sdk_dir | quote }}/include/config/kernel.release
+      register: native_sdk_check
+      changed_when: false
+      failed_when: (native_sdk_check.stdout | trim) != native_expected_release
+    - name: Create the smoke module directory
+      ansible.builtin.file:
+        path: "{{ native_smoke_dir }}"
+        state: directory
+        mode: '0700'
+    - name: Write the smoke module
+      ansible.builtin.copy:
+        dest: "{{ native_smoke_dir }}/{{ item.name }}"
+        content: "{{ item.content }}"
+        mode: '0600'
+      loop:
+        - name: Makefile
+          content: "obj-m += native-sdk-smoke.o\n"
+        - name: native-sdk-smoke.c
+          content: |
+            // SPDX-License-Identifier: GPL-2.0-only
+            #include <linux/module.h>
+            static int __init smoke_init(void) { pr_info("native SDK smoke\n"); return 0; }
+            static void __exit smoke_exit(void) { }
+            module_init(smoke_init);
+            module_exit(smoke_exit);
+            MODULE_LICENSE("GPL");
+            MODULE_DESCRIPTION("Compile check for the native kernel SDK");
+    - name: Compile the smoke module
+      ansible.builtin.command:
+        argv:
+          - make
+          - -C
+          - "{{ native_sdk_dir }}"
+          - "O={{ native_sdk_dir }}"
+          - ARCH=arm64
+          - CROSS_COMPILE=aarch64-linux-gnu-
+          - LOCALVERSION=
+          - -j1
+          - "M={{ native_smoke_dir }}"
+          - KCFLAGS=-Werror
+          - modules
+      changed_when: true
+      register: native_smoke_compile
+    - name: Read the compiled module's vermagic
+      ansible.builtin.command:
+        argv: [modinfo, -F, vermagic, "{{ native_smoke_dir }}/native-sdk-smoke.ko"]
+      changed_when: false
+      register: native_smoke_vermagic
+      failed_when: native_expected_release not in native_smoke_vermagic.stdout
+    - name: Show the result
+      ansible.builtin.debug:
+        msg: "SDK ready at {{ native_sdk_dir }}; smoke module vermagic: {{ native_smoke_vermagic.stdout }}"

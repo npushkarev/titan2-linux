@@ -1,0 +1,124 @@
+---
+# Build one kernel module on the build host against the running kernel's SDK, copy it to the phone and
+# optionally load it, without a flash. Modules live under the dev directory and load with insmod.
+# R87 and older stop in the initramfs when /lib/modules/<their release> exists; R89 allows it.
+#
+#   ansible-playbook -i INVENTORY ansible/playbooks/native-module.yml \
+#     -e native_module_source=/absolute/local/dir -e native_module_file=name.ko \
+#     -e native_module_action=load
+#
+# native_module_action: build (default), load or unload.
+- name: Build or load a native kernel module
+  hosts: native_ram
+  gather_facts: false
+  become: false
+  any_errors_fatal: true
+  vars:
+    ansible_ssh_retries: 0
+    ansible_ssh_use_tty: false
+    native_module_action: build
+    native_module_params: ""
+    native_dev_root: /var/lib/titan2-native-dev
+    native_kernel_root: "{{ native_dev_root }}/{{ native_expected_release }}"
+    native_sdk_dir: "{{ native_kernel_root }}/sdk"
+    native_module_name: "{{ native_module_file | regex_replace('\\.ko$', '') }}"
+    native_module_dir: "{{ native_kernel_root }}/work/{{ native_module_name }}"
+    native_module_path: "{{ native_module_dir }}/{{ native_module_file }}"
+    native_build_dir: "{{ lookup('env', 'HOME') }}/.cache/titan2-native/{{ native_expected_release }}/{{ native_module_name }}"
+    native_module_kernel_name: "{{ native_module_name | replace('-', '_') }}"
+  tasks:
+    - name: Refuse any other device or missing inputs
+      ansible.builtin.assert:
+        that:
+          - native_expected_serial is match('^TITAN2[0-9A-Za-z]+$')
+          - native_identity_command is string
+          - native_module_file is defined
+          - native_module_file is match('^[A-Za-z0-9_-]+\.ko$')
+          - native_module_action in ['build', 'load', 'unload']
+    - name: Check device identity
+      ansible.builtin.raw: "{{ native_identity_command }}"
+      register: native_identity_result
+      changed_when: false
+      failed_when: >-
+        native_identity_result.rc != 0 or
+        'NATIVE_RAM_SSH_IDENTITY_OK' not in native_identity_result.stdout
+    - name: Build on the build host
+      when: native_module_action in ['build', 'load'] and native_module_source is defined
+      delegate_to: localhost
+      ansible.builtin.command:
+        argv:
+          - "{{ playbook_dir }}/../bin/titan2-native-build"
+          - "{{ native_expected_release }}"
+          - "{{ native_module_name }}"
+          - "{{ native_build_dir }}"
+          - "{{ native_module_source }}"
+      changed_when: true
+    - name: Upload the module
+      when: native_module_action in ['build', 'load'] and native_module_source is defined
+      block:
+        - name: Create the module directory
+          ansible.builtin.file:
+            path: "{{ native_module_dir }}"
+            state: directory
+            mode: '0700'
+        - name: Copy the module
+          ansible.builtin.copy:
+            src: "{{ native_build_dir }}/"
+            dest: "{{ native_module_dir }}/"
+            mode: '0644'
+    - name: Read the module description
+      when: native_module_action != 'unload'
+      ansible.builtin.command:
+        argv: [modinfo, "{{ native_module_path }}"]
+      register: native_module_info
+      changed_when: false
+      failed_when: native_expected_release not in native_module_info.stdout
+    - name: Show the module description
+      when: native_module_action != 'unload'
+      ansible.builtin.debug:
+        msg: "{{ native_module_info.stdout_lines | select('search', '^(filename|vermagic|depends|parm|alias):') | list }}"
+    - name: Read the time, to find what the kernel logs after it
+      ansible.builtin.raw: cut -d' ' -f1 /proc/uptime
+      register: native_log_before
+      changed_when: false
+    - name: Load the module
+      when: native_module_action == 'load'
+      ansible.builtin.raw: insmod {{ native_module_path | quote }} {{ native_module_params }}
+      register: native_module_load
+      changed_when: true
+      failed_when: false
+    - name: Unload the module
+      when: native_module_action == 'unload'
+      ansible.builtin.raw: rmmod {{ native_module_kernel_name | quote }}
+      register: native_module_unload
+      changed_when: true
+      failed_when: false
+    - name: Read what the kernel logged
+      ansible.builtin.raw: >-
+        dmesg | awk -v t={{ native_log_before.stdout | trim }} '{s=$0; gsub(/^\[ *|\].*$/,"",s); if (s+0>=t+0) print}' | head -60;
+        echo ---; lsmod | grep -E '^{{ native_module_kernel_name }}\b' || echo not-loaded;
+        tr -d '\n' < /proc/sys/kernel/tainted; echo ' tainted'
+      register: native_log_after
+      changed_when: false
+    - name: Show the result
+      ansible.builtin.debug:
+        msg:
+          action: "{{ native_module_action }}"
+          load_rc: "{{ native_module_load.rc | default('n/a') }}"
+          load_output: "{{ native_module_load.stderr_lines | default([]) }}"
+          unload_rc: "{{ native_module_unload.rc | default('n/a') }}"
+          kernel_log: "{{ native_log_after.stdout_lines }}"
+    - name: Read selected diagnostic messages before the Wi-Fi log displaces them
+      when: native_module_log_pattern is defined
+      ansible.builtin.raw: dmesg | grep -E {{ native_module_log_pattern | quote }}
+      register: native_module_diagnostic_log
+      changed_when: false
+      failed_when: false
+    - name: Show selected diagnostic messages
+      when: native_module_log_pattern is defined
+      ansible.builtin.debug:
+        msg: "{{ native_module_diagnostic_log.stdout_lines }}"
+    - name: Fail when the requested action failed
+      ansible.builtin.assert:
+        that: (native_module_load.rc | default(0)) == 0 and (native_module_unload.rc | default(0)) == 0
+        quiet: true

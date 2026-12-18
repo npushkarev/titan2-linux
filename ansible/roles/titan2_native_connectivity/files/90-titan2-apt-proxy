@@ -1,0 +1,5 @@
+// Use the USB console's proxy only while it is there; see apt-proxy-detect.
+Acquire::http::Proxy-Auto-Detect "/usr/local/libexec/titan2-native/apt-proxy-detect";
+Acquire::https::Proxy-Auto-Detect "/usr/local/libexec/titan2-native/apt-proxy-detect";
+Acquire::https::Timeout "30";
+Acquire::Retries "1";

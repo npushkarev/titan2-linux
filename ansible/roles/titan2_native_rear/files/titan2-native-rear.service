@@ -1,0 +1,14 @@
+[Unit]
+Description=Titan 2 rear CO5300 OLED display and Hynitron rear touch UI
+After=titan2-native-bringup.service titan2-chargerd.service titan2-lomiri-session.service
+Wants=titan2-chargerd.service
+
+[Service]
+Type=simple
+ExecStartPre=/usr/local/libexec/titan2-native/titan2-rear-bringup
+ExecStart=/usr/local/sbin/titan2-rear-ui daemon --timeout 20 --brightness 180
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=titan2-native.target

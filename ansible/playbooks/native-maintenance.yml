@@ -1,0 +1,264 @@
+---
+# Inspect and maintain the native Ubuntu 24.04 ARM64 system on Titan 2.
+#
+# Default run is read-only (disk, package database, held packages, failed units).
+# Enable maintenance actions explicitly:
+#   ansible-playbook -i ~/.config/titan2-native/inventory.json ansible/playbooks/native-maintenance.yml \
+#     -e native_maintenance_cleanup_tmp=true \
+#     -e native_maintenance_vacuum_journal=true \
+#     -e native_maintenance_fix_wait_online=true
+#
+# Never touches partition backups (*.img, super-slot*.bin, /var/lib/*-backup-*),
+# R89 boot artifacts (r89.config, native-Image, native-initrd, native-fdt.bin),
+# SDK trees (/opt/native-titan2-sdk-*), attempt evidence (native-r52..r60-*),
+# custom Mesa (/opt/mesa-26.3), modem NVRAM, or /home/t2-lomiri.
+- name: Maintain native Linux on the Titan 2
+  hosts: native_ram
+  gather_facts: false
+  become: false
+  any_errors_fatal: true
+  vars:
+    ansible_ssh_retries: 0
+    ansible_ssh_use_tty: false
+    native_maintenance_cleanup_tmp: false
+    native_maintenance_vacuum_journal: false
+    native_maintenance_fix_wait_online: false
+    native_maintenance_fix_pam_lastlog: false
+    native_maintenance_clean_lomiri_drawer: false
+    native_maintenance_fix_blueman_applet: false
+    native_maintenance_drawer_hidden_apps:
+      - blueman-adapters.desktop
+      - fish.desktop
+      - htop.desktop
+      - mate-about-me.desktop
+      - mate-about.desktop
+      - mate-appearance-properties.desktop
+      - mate-at-properties.desktop
+      - mate-color-select.desktop
+      - mate-default-applications-properties.desktop
+      - mate-display-properties.desktop
+      - mate-font-viewer.desktop
+      - mate-keybinding.desktop
+      - mate-keyboard.desktop
+      - mate-network-properties.desktop
+      - mate-settings-mouse.desktop
+      - mate-theme-installer.desktop
+      - mate-time-admin.desktop
+      - mate-window-properties.desktop
+      - matecc.desktop
+      - mc.desktop
+      - mcedit.desktop
+      - nvim.desktop
+      - vim.desktop
+    native_maintenance_journal_max_age: 14d
+    native_maintenance_journal_max_size: 64M
+    native_maintenance_tmp_cleaner: |
+      import fnmatch, json, os, shutil
+
+      BASE = '/var/tmp'
+      EXACT_TARGETS = [
+          'r90-build',
+          'titan2-conn-build',
+          'titan2-graphics-debug',
+          'titan2-gdb-debug',
+          'titan2-terminal-acceptance-r3',
+          'titan2-terminal-acceptance-r4',
+          'titan2-terminal-acceptance-results',
+          'titan2-empty-home',
+          'titan2-happ-test-home',
+          'terminal-valgrind.log',
+          'titan2-terminal-fixed-valgrind-r2.log',
+          '__pycache__',
+      ]
+      GLOB_TARGETS = [
+          'titan2-android-initrd-*',
+          'titan2-android-vendor-*',
+          'titan2-android-composed-*',
+          'titan2-happ-*.png',
+          'titan2-graphics-*.png',
+          'titan2-kmscube-*.png',
+          'titan2-debug-symbols.png',
+          'titan2-menu.png',
+          'titan2-menu-shell.png',
+          'native-r90.png',
+      ]
+      PROTECTED_SUFFIXES = ('.img', '.bin', '.config')
+
+      def tree_bytes(path):
+          if os.path.islink(path) or not os.path.isdir(path):
+              try:
+                  return os.lstat(path).st_size
+              except OSError:
+                  return 0
+          total = 0
+          for root, _dirs, files in os.walk(path):
+              for name in files:
+                  try:
+                      total += os.lstat(os.path.join(root, name)).st_size
+                  except OSError:
+                      pass
+          return total
+
+      removed = []
+      reclaimed = 0
+      base_real = os.path.realpath(BASE)
+      for entry in sorted(os.listdir(BASE)):
+          if entry.startswith(('systemd-private-', 'native-r5', 'native-r6')):
+              continue
+          if entry.endswith(PROTECTED_SUFFIXES):
+              continue
+          matched = entry in EXACT_TARGETS or any(fnmatch.fnmatchcase(entry, pat) for pat in GLOB_TARGETS)
+          if not matched:
+              continue
+          full = os.path.join(BASE, entry)
+          if os.path.islink(full):
+              continue
+          if os.path.dirname(os.path.realpath(full)) != base_real:
+              continue
+          reclaimed += tree_bytes(full)
+          if os.path.isdir(full):
+              shutil.rmtree(full)
+          else:
+              os.unlink(full)
+          removed.append(entry)
+      print(json.dumps({'removed_count': len(removed), 'reclaimed_bytes': reclaimed, 'removed': removed}))
+  tasks:
+    - name: Refuse any other device
+      ansible.builtin.assert:
+        that:
+          - native_expected_serial is match('^TITAN2[0-9A-Za-z]+$')
+          - native_identity_command is string
+    - name: Check device identity
+      ansible.builtin.raw: "{{ native_identity_command }}"
+      register: native_maintenance_identity
+      changed_when: false
+      failed_when: >-
+        native_maintenance_identity.rc != 0 or
+        'NATIVE_RAM_SSH_IDENTITY_OK' not in native_maintenance_identity.stdout
+      no_log: true
+    - name: Remove allowlisted build and debug scratch leftovers from /var/tmp
+      when: native_maintenance_cleanup_tmp | bool
+      ansible.builtin.raw: >-
+        /usr/bin/python3 -I -B -c {{ native_maintenance_tmp_cleaner | quote }}
+      register: native_maintenance_tmp_result
+      changed_when: "'\"removed_count\": 0' not in native_maintenance_tmp_result.stdout"
+    - name: Show /var/tmp cleanup result
+      when: native_maintenance_cleanup_tmp | bool
+      ansible.builtin.debug:
+        msg: "{{ native_maintenance_tmp_result.stdout | trim }}"
+    - name: Vacuum systemd journal
+      when: native_maintenance_vacuum_journal | bool
+      ansible.builtin.raw: >-
+        journalctl --vacuum-time={{ native_maintenance_journal_max_age | quote }} &&
+        journalctl --vacuum-size={{ native_maintenance_journal_max_size | quote }}
+      register: native_maintenance_journal
+      changed_when: >-
+        native_maintenance_journal.stdout is search('freed [1-9]', ignorecase=True)
+    # systemd-networkd manages only link-local usb0 (RequiredForOnline=no) while
+    # NetworkManager owns wlan0, so systemd-networkd-wait-online always times out
+    # after 120 s when docker.service or packagekit.service pulls network-online.target.
+    - name: Disable systemd-networkd-wait-online and clear stale failure
+      when: native_maintenance_fix_wait_online | bool
+      ansible.builtin.raw: |
+        set -eu
+        changed=0
+        if [ -L /etc/systemd/system/network-online.target.wants/systemd-networkd-wait-online.service ]; then
+          systemctl disable systemd-networkd-wait-online.service
+          changed=1
+        fi
+        systemctl daemon-reload
+        if systemctl is-failed -q systemd-networkd-wait-online.service; then
+          systemctl reset-failed systemd-networkd-wait-online.service
+          changed=1
+        fi
+        echo "WAIT_ONLINE_CHANGED=${changed}"
+      register: native_maintenance_wait_online
+      changed_when: "'WAIT_ONLINE_CHANGED=1' in native_maintenance_wait_online.stdout"
+    # Ubuntu 24.04 dropped pam_lastlog.so, leaving a faulty-module error in /etc/pam.d/login
+    # on every session start. Comment it only when no pam_lastlog.so exists on the system.
+    - name: Comment out removed pam_lastlog.so in /etc/pam.d/login
+      when: native_maintenance_fix_pam_lastlog | bool
+      ansible.builtin.raw: |
+        set -eu
+        changed=0
+        if [ ! -e /usr/lib/security/pam_lastlog.so ] &&
+           [ ! -e /usr/lib/aarch64-linux-gnu/security/pam_lastlog.so ] &&
+           grep -qE '^[[:space:]]*session[[:space:]]+optional[[:space:]]+pam_lastlog\.so' /etc/pam.d/login; then
+          sed -i -E 's|^([[:space:]]*session[[:space:]]+optional[[:space:]]+pam_lastlog\.so)|# \1 # removed in Ubuntu 24.04|' /etc/pam.d/login
+          changed=1
+        fi
+        echo "PAM_LASTLOG_CHANGED=${changed}"
+      register: native_maintenance_pam_lastlog
+      changed_when: "'PAM_LASTLOG_CHANGED=1' in native_maintenance_pam_lastlog.stdout"
+    # Hide non-touch desktop/CLI .desktop entries (MATE control panels pulled by blueman,
+    # console editors/tools) via user-local NoDisplay=true overrides so apt upgrades stay clean.
+    - name: Hide non-touch desktop clutter from Lomiri app drawer
+      when: native_maintenance_clean_lomiri_drawer | bool
+      ansible.builtin.raw: |
+        set -eu
+        dir=/home/t2-lomiri/.local/share/applications
+        mkdir -p "$dir"
+        chown t2-lomiri:t2-lomiri "$dir"
+        changed=0
+        for name in {{ native_maintenance_drawer_hidden_apps | map('quote') | join(' ') }}; do
+          [ -f "/usr/share/applications/$name" ] || continue
+          dest="$dir/$name"
+          if [ ! -f "$dest" ] || ! grep -qx 'NoDisplay=true' "$dest"; then
+            printf '[Desktop Entry]\nNoDisplay=true\n' > "$dest"
+            chown t2-lomiri:t2-lomiri "$dest"
+            chmod 0644 "$dest"
+            changed=1
+          fi
+        done
+        echo "DRAWER_CHANGED=${changed}"
+      register: native_maintenance_drawer
+      changed_when: "'DRAWER_CHANGED=1' in native_maintenance_drawer.stdout"
+    # Lomiri has no GTK system tray; blueman-applet fails on every user login.
+    # Mask its user systemd unit and hide its XDG autostart entry for t2-lomiri.
+    - name: Mask unused blueman-applet user unit in Lomiri session
+      when: native_maintenance_fix_blueman_applet | bool
+      ansible.builtin.raw: |
+        set -eu
+        changed=0
+        u_dir=/home/t2-lomiri/.config/systemd/user
+        a_dir=/home/t2-lomiri/.config/autostart
+        mkdir -p "$u_dir" "$a_dir"
+        chown t2-lomiri:t2-lomiri /home/t2-lomiri/.config /home/t2-lomiri/.config/systemd "$u_dir" "$a_dir"
+        if [ "$(readlink "$u_dir/blueman-applet.service" 2>/dev/null || true)" != "/dev/null" ]; then
+          ln -sf /dev/null "$u_dir/blueman-applet.service"
+          chown -h t2-lomiri:t2-lomiri "$u_dir/blueman-applet.service"
+          changed=1
+        fi
+        if [ ! -f "$a_dir/blueman.desktop" ] || ! grep -qx 'Hidden=true' "$a_dir/blueman.desktop"; then
+          printf '[Desktop Entry]\nHidden=true\n' > "$a_dir/blueman.desktop"
+          chown t2-lomiri:t2-lomiri "$a_dir/blueman.desktop"
+          chmod 0644 "$a_dir/blueman.desktop"
+          changed=1
+        fi
+        systemctl --user -M t2-lomiri@ daemon-reload 2>/dev/null || true
+        systemctl --user -M t2-lomiri@ reset-failed blueman-applet.service 2>/dev/null || true
+        echo "BLUEMAN_CHANGED=${changed}"
+      register: native_maintenance_blueman
+      changed_when: "'BLUEMAN_CHANGED=1' in native_maintenance_blueman.stdout"
+    - name: Collect health report
+      ansible.builtin.raw: |
+        set -eu
+        echo "=== DISK ==="
+        df -h /
+        du -sh /var/tmp /var/log/journal 2>/dev/null || true
+        echo "=== HELD PACKAGES ==="
+        apt-mark showhold
+        echo "=== FAILED UNITS ==="
+        systemctl --failed --no-pager --plain
+      register: native_maintenance_health
+      changed_when: false
+    - name: Show health report
+      ansible.builtin.debug:
+        msg: "{{ native_maintenance_health.stdout_lines }}"
+    - name: Check the package database
+      ansible.builtin.raw: dpkg --audit
+      register: native_maintenance_dpkg
+      changed_when: false
+      failed_when: >-
+        native_maintenance_dpkg.rc != 0 or
+        (native_maintenance_dpkg.stdout | trim | length) > 0

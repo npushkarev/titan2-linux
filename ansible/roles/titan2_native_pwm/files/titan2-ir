@@ -1,0 +1,638 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""Titan 2 Universal IR Remote app for Lomiri wrapping /usr/local/bin/ir."""
+import json
+import os
+import queue
+import re
+import subprocess
+import sys
+import threading
+
+QML = '/usr/local/share/titan2-ir/Main.qml'
+IR_BIN = '/usr/local/bin/ir'
+HW_CTL = '/usr/local/sbin/titan2-hw-ctl'
+IR_DEVICE = '/dev/lirc0'
+
+TV_BRANDS = (
+    ('tv-lg', 'LG'),
+    ('tv-samsung', 'Samsung'),
+    ('tv-sony', 'Sony'),
+    ('tv-hisense', 'Hisense'),
+    ('tv-xiaomi', 'Xiaomi'),
+    ('tv-philips', 'Philips'),
+    ('tv-toshiba', 'Toshiba'),
+    ('tv-panasonic', 'Panasonic'),
+)
+TV_MEDIA_BRANDS = frozenset({'tv-lg', 'tv-samsung'})
+
+AC_BRANDS = (
+    ('coolix-ac', 'Midea / Ballu'),
+    ('gree-ac', 'Gree / C&H'),
+)
+AC_MODES = ('cool', 'heat', 'dry', 'fan', 'auto')
+AC_MODE_LABELS = ('Охл', 'Тепло', 'Сушка', 'Вент', 'Авто')
+AC_FANS = ('auto', 'min', 'med', 'max')
+AC_FAN_LABELS = ('Авто', 'Мин', 'Сред', 'Макс')
+AC_MIN_TEMP = {'coolix-ac': 17, 'gree-ac': 16}
+AC_MAX_TEMP = 30
+
+CUSTOM_PROTOCOLS = ('nec', 'necext', 'samsung', 'sony', 'rc5', 'panasonic', 'raw')
+MAX_CUSTOM_BUTTONS = 32
+MAX_RAW_PULSES = 1024
+MAX_RAW_TOTAL_US = 2000000
+
+
+def state_file_path():
+    base = os.environ.get('XDG_DATA_HOME') or os.path.join(os.path.expanduser('~'), '.local', 'share')
+    return os.path.join(base, 'titan2-ir', 'state.json')
+
+
+def default_state():
+    return {
+        'tab': 0,
+        'tv_brand': 0,
+        'ac_brand': 0,
+        'ac_mode': 0,
+        'ac_temp': 22,
+        'ac_fan': 0,
+        'ac_swing': False,
+        'ac_turbo': False,
+        'haptic': True,
+        'custom': [],
+    }
+
+
+def _clamp_int(val, lo, hi, fallback):
+    try:
+        num = int(val)
+    except (TypeError, ValueError):
+        return fallback
+    return max(lo, min(hi, num))
+
+
+def parse_custom_code(protocol, code_text):
+    """Validate protocol and code string; return normalized token list or raise ValueError."""
+    if protocol not in CUSTOM_PROTOCOLS:
+        raise ValueError(f'Неизвестный протокол: {protocol}')
+    tokens = [tok for tok in re.split(r'[\s,;]+', (code_text or '').strip()) if tok]
+    if not tokens:
+        raise ValueError('Введите код команды')
+
+    def parse_int(tok, lo, hi, label):
+        try:
+            val = int(tok, 0)
+        except ValueError as err:
+            raise ValueError(f'Неверное число ({label}): {tok}') from err
+        if not lo <= val <= hi:
+            raise ValueError(f'{label} вне диапазона {lo}..{hi}: {tok}')
+        return val
+
+    if protocol in ('nec', 'samsung'):
+        if len(tokens) != 2:
+            raise ValueError(f'{protocol.upper()}: нужны 2 байта (адрес и команда, напр. 0x04 0x08)')
+        a = parse_int(tokens[0], 0, 0xFF, 'адрес')
+        c = parse_int(tokens[1], 0, 0xFF, 'команда')
+        return [f'0x{a:02X}', f'0x{c:02X}']
+    if protocol in ('necext', 'panasonic'):
+        if len(tokens) != 3:
+            hint = '0x00 0xBF 0x0D' if protocol == 'necext' else '128 0 61'
+            raise ValueError(f'{protocol}: нужны 3 байта (напр. {hint})')
+        a = parse_int(tokens[0], 0, 0xFF, 'байт 1')
+        b = parse_int(tokens[1], 0, 0xFF, 'байт 2')
+        c = parse_int(tokens[2], 0, 0xFF, 'команда')
+        if protocol == 'necext':
+            return [f'0x{a:02X}', f'0x{b:02X}', f'0x{c:02X}']
+        return [str(a), str(b), str(c)]
+    if protocol in ('sony', 'rc5'):
+        if len(tokens) != 2:
+            raise ValueError(f'{protocol.upper()}: адрес (0..31) и команда (0..127)')
+        a = parse_int(tokens[0], 0, 0x1F, 'адрес')
+        c = parse_int(tokens[1], 0, 0x7F, 'команда')
+        return [f'0x{a:02X}', f'0x{c:02X}']
+    # raw
+    if len(tokens) % 2 != 1:
+        raise ValueError('Raw: нужно нечётное число длительностей (импульс пауза ... импульс)')
+    if len(tokens) > MAX_RAW_PULSES:
+        raise ValueError(f'Raw: слишком много импульсов (макс. {MAX_RAW_PULSES})')
+    pulses = [parse_int(tok, 1, 99999, 'мкс') for tok in tokens]
+    if sum(pulses) > MAX_RAW_TOTAL_US:
+        raise ValueError('Raw: суммарная длительность превышает 2 с')
+    return [str(p) for p in pulses]
+
+
+def sanitize_state(raw):
+    base = default_state()
+    if not isinstance(raw, dict):
+        return base
+    base['tab'] = _clamp_int(raw.get('tab'), 0, 2, 0)
+    base['tv_brand'] = _clamp_int(raw.get('tv_brand'), 0, len(TV_BRANDS) - 1, 0)
+    base['ac_brand'] = _clamp_int(raw.get('ac_brand'), 0, len(AC_BRANDS) - 1, 0)
+    base['ac_mode'] = _clamp_int(raw.get('ac_mode'), 0, len(AC_MODES) - 1, 0)
+    ac_id = AC_BRANDS[base['ac_brand']][0]
+    base['ac_temp'] = _clamp_int(raw.get('ac_temp'), AC_MIN_TEMP[ac_id], AC_MAX_TEMP, 22)
+    base['ac_fan'] = _clamp_int(raw.get('ac_fan'), 0, len(AC_FANS) - 1, 0)
+    base['ac_swing'] = bool(raw.get('ac_swing', False))
+    base['ac_turbo'] = bool(raw.get('ac_turbo', False))
+    base['haptic'] = bool(raw.get('haptic', True))
+    custom_in = raw.get('custom')
+    if isinstance(custom_in, list):
+        clean = []
+        for entry in custom_in[:MAX_CUSTOM_BUTTONS]:
+            if not isinstance(entry, dict):
+                continue
+            name = str(entry.get('name', '')).strip()[:28]
+            proto = str(entry.get('protocol', '')).strip().lower()
+            code = str(entry.get('code', '')).strip()
+            if not name:
+                continue
+            try:
+                norm = ' '.join(parse_custom_code(proto, code))
+            except ValueError:
+                continue
+            clean.append({'name': name, 'protocol': proto, 'code': norm})
+        base['custom'] = clean
+    return base
+
+
+def load_state(path):
+    try:
+        with open(path, encoding='utf-8') as stream:
+            return sanitize_state(json.load(stream))
+    except (OSError, ValueError):
+        return default_state()
+
+
+def save_state(path, state):
+    clean = sanitize_state(state)
+    parent = os.path.dirname(path)
+    if parent:
+        os.makedirs(parent, mode=0o700, exist_ok=True)
+        try:
+            os.chmod(parent, 0o700)
+        except OSError:
+            pass
+    tmp = f'{path}.tmp.{os.getpid()}'
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_CLOEXEC
+    fd = os.open(tmp, flags, 0o600)
+    try:
+        with os.fdopen(fd, 'w', encoding='utf-8') as stream:
+            json.dump(clean, stream, ensure_ascii=False, indent=2)
+            stream.write('\n')
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def build_tv_argv(ir_bin, brand_id, button, rc5_toggle=0):
+    if brand_id == 'tv-philips':
+        return [ir_bin, '--toggle', str(rc5_toggle & 1), brand_id, button]
+    return [ir_bin, brand_id, button]
+
+
+def build_ac_argv(ir_bin, brand_id, action, mode, temp, fan, swing=False, turbo=False):
+    min_t = AC_MIN_TEMP[brand_id]
+    clamped = max(min_t, min(AC_MAX_TEMP, int(temp)))
+    if brand_id == 'coolix-ac':
+        if action in ('off', 'swing', 'turbo', 'led', 'sleep'):
+            return [ir_bin, 'coolix-ac', action]
+        if action == 'on':
+            return [ir_bin, 'coolix-ac', 'on', mode, str(clamped), fan]
+        raise ValueError(f'Unknown Coolix action: {action}')
+    if brand_id == 'gree-ac':
+        if action == 'off':
+            return [ir_bin, 'gree-ac', 'off', mode, str(clamped), fan]
+        if action == 'on':
+            argv = [ir_bin, 'gree-ac', 'on', mode, str(clamped), fan]
+            if swing:
+                argv.append('swing')
+            if turbo:
+                argv.append('turbo')
+            return argv
+        raise ValueError(f'Unknown Gree action: {action}')
+    raise ValueError(f'Unknown AC brand: {brand_id}')
+
+
+def build_custom_argv(ir_bin, protocol, code_text, rc5_toggle=0):
+    tokens = parse_custom_code(protocol, code_text)
+    if protocol == 'rc5':
+        return [ir_bin, '--toggle', str(rc5_toggle & 1), 'rc5', *tokens]
+    return [ir_bin, protocol, *tokens]
+
+
+def pulse_haptic():
+    if not os.path.exists(HW_CTL):
+        return
+    try:
+        subprocess.run(
+            ['sudo', '-n', HW_CTL, 'vibrate', '22'],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL, timeout=1, check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
+def main():
+    from PyQt5.QtCore import QObject, QUrl, pyqtProperty, pyqtSignal, pyqtSlot
+    from PyQt5.QtGui import QGuiApplication
+    from PyQt5.QtQuick import QQuickView
+
+    app = QGuiApplication(sys.argv)
+    app.setDesktopFileName('titan2-ir')
+
+    class Bridge(QObject):
+        changed = pyqtSignal()
+        customChanged = pyqtSignal()
+        scanChanged = pyqtSignal()
+        busyChanged = pyqtSignal()
+        txFlash = pyqtSignal()
+        statusChanged = pyqtSignal(str, bool, arguments=['text', 'isError'])
+
+        def __init__(self):
+            super().__init__()
+            self._state_path = state_file_path()
+            self._state = load_state(self._state_path)
+            self._rc5_toggle = 0
+            self._scan_active = False
+            self._scan_idx = self._state['tv_brand']
+            self._inflight = 0
+            self._lock = threading.Lock()
+            self._device_ready = os.path.exists(IR_DEVICE)
+            self._queue = queue.Queue(maxsize=4)
+            self._worker = threading.Thread(target=self._run_worker, daemon=True)
+            self._worker.start()
+
+        def _persist(self):
+            try:
+                save_state(self._state_path, self._state)
+            except OSError:
+                pass
+
+        def _enqueue(self, argv, label):
+            try:
+                self._queue.put_nowait((argv, label, self._state['haptic']))
+            except queue.Full:
+                return
+            with self._lock:
+                self._inflight += 1
+                became_busy = self._inflight == 1
+            if became_busy:
+                self.busyChanged.emit()
+
+        def _run_worker(self):
+            while True:
+                item = self._queue.get()
+                if item is None:
+                    break
+                argv, label, do_haptic = item
+                try:
+                    self.txFlash.emit()
+                    if do_haptic:
+                        pulse_haptic()
+                    done = subprocess.run(
+                        argv, stdin=subprocess.DEVNULL,
+                        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                        timeout=5, check=False,
+                    )
+                    if done.returncode == 0:
+                        self.statusChanged.emit(f'Отправлено: {label}', False)
+                    else:
+                        err = done.stderr.decode('utf-8', 'replace').strip()
+                        self.statusChanged.emit(f'Ошибка: {err or done.returncode}', True)
+                except (OSError, subprocess.SubprocessError) as exc:
+                    self.statusChanged.emit(f'Ошибка запуска: {exc}', True)
+                finally:
+                    self._queue.task_done()
+                    with self._lock:
+                        self._inflight = max(0, self._inflight - 1)
+                        became_idle = self._inflight == 0
+                    if became_idle:
+                        self.busyChanged.emit()
+
+        def shutdown(self):
+            try:
+                self._queue.put_nowait(None)
+            except queue.Full:
+                pass
+
+        # General properties
+        @pyqtProperty(int, notify=changed)
+        def tabIndex(self):
+            return self._state['tab']
+
+        @pyqtProperty(bool, notify=changed)
+        def hapticEnabled(self):
+            return self._state['haptic']
+
+        @pyqtProperty(bool, constant=True)
+        def deviceReady(self):
+            return self._device_ready
+
+        @pyqtProperty(bool, notify=busyChanged)
+        def busy(self):
+            with self._lock:
+                return self._inflight > 0
+
+        # TV properties
+        @pyqtProperty(int, notify=changed)
+        def brandIndex(self):
+            return self._state['tv_brand']
+
+        @pyqtProperty('QVariantList', constant=True)
+        def brandLabels(self):
+            return [label for _, label in TV_BRANDS]
+
+        @pyqtProperty(bool, notify=changed)
+        def brandHasMedia(self):
+            return TV_BRANDS[self._state['tv_brand']][0] in TV_MEDIA_BRANDS
+
+        # Scanner properties
+        @pyqtProperty(bool, notify=scanChanged)
+        def scanActive(self):
+            return self._scan_active
+
+        @pyqtProperty(int, notify=scanChanged)
+        def scanIndex(self):
+            return self._scan_idx
+
+        @pyqtProperty(str, notify=scanChanged)
+        def scanBrandLabel(self):
+            return TV_BRANDS[self._scan_idx][1]
+
+        # AC properties
+        @pyqtProperty(int, notify=changed)
+        def acBrandIndex(self):
+            return self._state['ac_brand']
+
+        @pyqtProperty('QVariantList', constant=True)
+        def acBrandLabels(self):
+            return [label for _, label in AC_BRANDS]
+
+        @pyqtProperty(int, notify=changed)
+        def acModeIndex(self):
+            return self._state['ac_mode']
+
+        @pyqtProperty(int, notify=changed)
+        def acTemp(self):
+            return self._state['ac_temp']
+
+        @pyqtProperty(int, notify=changed)
+        def acMinTemp(self):
+            return AC_MIN_TEMP[AC_BRANDS[self._state['ac_brand']][0]]
+
+        @pyqtProperty(int, notify=changed)
+        def acFanIndex(self):
+            return self._state['ac_fan']
+
+        @pyqtProperty(bool, notify=changed)
+        def acSwing(self):
+            return self._state['ac_swing']
+
+        @pyqtProperty(bool, notify=changed)
+        def acTurbo(self):
+            return self._state['ac_turbo']
+
+        # Custom buttons property
+        @pyqtProperty('QVariantList', notify=customChanged)
+        def customButtons(self):
+            return list(self._state['custom'])
+
+        # Slots: general
+        @pyqtSlot(int)
+        def setTab(self, idx):
+            if 0 <= idx <= 2 and self._state['tab'] != idx:
+                self._state['tab'] = idx
+                self._persist()
+                self.changed.emit()
+
+        @pyqtSlot(bool)
+        def setHaptic(self, enabled):
+            val = bool(enabled)
+            if self._state['haptic'] != val:
+                self._state['haptic'] = val
+                self._persist()
+                self.changed.emit()
+
+        # Slots: TV
+        @pyqtSlot(int)
+        def pickBrand(self, idx):
+            if 0 <= idx < len(TV_BRANDS):
+                self._state['tv_brand'] = idx
+                self._persist()
+                self.changed.emit()
+                self.statusChanged.emit(f'Выбран ТВ: {TV_BRANDS[idx][1]}', False)
+
+        @pyqtSlot(str)
+        def sendButton(self, btn):
+            brand_id, brand_label = TV_BRANDS[self._state['tv_brand']]
+            toggle = self._rc5_toggle
+            if brand_id == 'tv-philips':
+                self._rc5_toggle ^= 1
+            argv = build_tv_argv(IR_BIN, brand_id, btn, rc5_toggle=toggle)
+            self._enqueue(argv, f'{brand_label} · {btn}')
+
+        # Slots: universal TV power scanner
+        @pyqtSlot()
+        def startScan(self):
+            self._scan_active = True
+            self._scan_idx = self._state['tv_brand']
+            self.scanChanged.emit()
+            self._send_scan_power()
+
+        @pyqtSlot()
+        def stopScan(self):
+            if self._scan_active:
+                self._scan_active = False
+                self.scanChanged.emit()
+
+        @pyqtSlot()
+        def scanNext(self):
+            self._scan_idx = (self._scan_idx + 1) % len(TV_BRANDS)
+            self.scanChanged.emit()
+            self._send_scan_power()
+
+        @pyqtSlot()
+        def scanPrev(self):
+            self._scan_idx = (self._scan_idx - 1) % len(TV_BRANDS)
+            self.scanChanged.emit()
+            self._send_scan_power()
+
+        @pyqtSlot()
+        def scanTestCurrent(self):
+            self._send_scan_power()
+
+        @pyqtSlot()
+        def scanApply(self):
+            self._state['tv_brand'] = self._scan_idx
+            self._scan_active = False
+            self._persist()
+            self.changed.emit()
+            self.scanChanged.emit()
+            self.statusChanged.emit(f'Сохранена марка ТВ: {TV_BRANDS[self._scan_idx][1]}', False)
+
+        def _send_scan_power(self):
+            brand_id, brand_label = TV_BRANDS[self._scan_idx]
+            toggle = self._rc5_toggle
+            if brand_id == 'tv-philips':
+                self._rc5_toggle ^= 1
+            argv = build_tv_argv(IR_BIN, brand_id, 'power', rc5_toggle=toggle)
+            self._enqueue(argv, f'Тест питания · {brand_label}')
+
+        # Slots: AC
+        @pyqtSlot(int)
+        def pickAcBrand(self, idx):
+            if 0 <= idx < len(AC_BRANDS):
+                self._state['ac_brand'] = idx
+                min_t = AC_MIN_TEMP[AC_BRANDS[idx][0]]
+                if self._state['ac_temp'] < min_t:
+                    self._state['ac_temp'] = min_t
+                self._persist()
+                self.changed.emit()
+
+        @pyqtSlot(int)
+        def pickAcMode(self, idx):
+            if 0 <= idx < len(AC_MODES):
+                self._state['ac_mode'] = idx
+                self._persist()
+                self.changed.emit()
+
+        @pyqtSlot(int)
+        def pickAcFan(self, idx):
+            if 0 <= idx < len(AC_FANS):
+                self._state['ac_fan'] = idx
+                self._persist()
+                self.changed.emit()
+
+        @pyqtSlot(int)
+        def stepAcTemp(self, delta):
+            min_t = AC_MIN_TEMP[AC_BRANDS[self._state['ac_brand']][0]]
+            new_t = max(min_t, min(AC_MAX_TEMP, self._state['ac_temp'] + int(delta)))
+            if new_t != self._state['ac_temp']:
+                self._state['ac_temp'] = new_t
+                self._persist()
+                self.changed.emit()
+
+        @pyqtSlot()
+        def toggleAcSwing(self):
+            self._state['ac_swing'] = not self._state['ac_swing']
+            self._persist()
+            self.changed.emit()
+            self.sendAc('on')
+
+        @pyqtSlot()
+        def toggleAcTurbo(self):
+            self._state['ac_turbo'] = not self._state['ac_turbo']
+            self._persist()
+            self.changed.emit()
+            self.sendAc('on')
+
+        @pyqtSlot(str)
+        def sendAc(self, action):
+            brand_id, brand_label = AC_BRANDS[self._state['ac_brand']]
+            mode = AC_MODES[self._state['ac_mode']]
+            fan = AC_FANS[self._state['ac_fan']]
+            temp = self._state['ac_temp']
+            try:
+                argv = build_ac_argv(
+                    IR_BIN, brand_id, action, mode, temp, fan,
+                    swing=self._state['ac_swing'], turbo=self._state['ac_turbo'],
+                )
+            except ValueError as exc:
+                self.statusChanged.emit(f'Ошибка: {exc}', True)
+                return
+            if action == 'on':
+                label = (
+                    f'{brand_label} · {AC_MODE_LABELS[self._state["ac_mode"]]} '
+                    f'{temp} °C · {AC_FAN_LABELS[self._state["ac_fan"]]}'
+                )
+            else:
+                label = f'{brand_label} · {action}'
+            self._enqueue(argv, label)
+
+        # Slots: custom buttons
+        @pyqtSlot(str, str, result=bool)
+        def testCustom(self, protocol, code_text):
+            proto = (protocol or '').strip().lower()
+            toggle = self._rc5_toggle
+            if proto == 'rc5':
+                self._rc5_toggle ^= 1
+            try:
+                argv = build_custom_argv(IR_BIN, proto, code_text, rc5_toggle=toggle)
+            except ValueError as exc:
+                self.statusChanged.emit(str(exc), True)
+                return False
+            self._enqueue(argv, f'Тест {proto.upper()} · {code_text.strip()}')
+            return True
+
+        @pyqtSlot(str, str, str, result=bool)
+        def addCustom(self, name, protocol, code_text):
+            clean_name = (name or '').strip()[:28]
+            if not clean_name:
+                self.statusChanged.emit('Введите название кнопки', True)
+                return False
+            if len(self._state['custom']) >= MAX_CUSTOM_BUTTONS:
+                self.statusChanged.emit(f'Достигнут лимит кнопок ({MAX_CUSTOM_BUTTONS})', True)
+                return False
+            proto = (protocol or '').strip().lower()
+            try:
+                tokens = parse_custom_code(proto, code_text)
+            except ValueError as exc:
+                self.statusChanged.emit(str(exc), True)
+                return False
+            self._state['custom'].append({
+                'name': clean_name,
+                'protocol': proto,
+                'code': ' '.join(tokens),
+            })
+            self._persist()
+            self.customChanged.emit()
+            self.statusChanged.emit(f'Сохранена кнопка: {clean_name}', False)
+            return True
+
+        @pyqtSlot(int)
+        def sendCustom(self, idx):
+            if not 0 <= idx < len(self._state['custom']):
+                return
+            entry = self._state['custom'][idx]
+            proto = entry['protocol']
+            toggle = self._rc5_toggle
+            if proto == 'rc5':
+                self._rc5_toggle ^= 1
+            try:
+                argv = build_custom_argv(IR_BIN, proto, entry['code'], rc5_toggle=toggle)
+            except ValueError as exc:
+                self.statusChanged.emit(str(exc), True)
+                return
+            self._enqueue(argv, entry['name'])
+
+        @pyqtSlot(int)
+        def deleteCustom(self, idx):
+            if 0 <= idx < len(self._state['custom']):
+                removed = self._state['custom'].pop(idx)
+                self._persist()
+                self.customChanged.emit()
+                self.statusChanged.emit(f'Удалена кнопка: {removed["name"]}', False)
+
+    bridge = Bridge()
+    view = QQuickView()
+    view.setResizeMode(QQuickView.SizeRootObjectToView)
+    view.rootContext().setContextProperty('irctl', bridge)
+    view.setSource(QUrl.fromLocalFile(QML))
+    if view.status() != QQuickView.Ready:
+        for err in view.errors():
+            print(err.toString(), file=sys.stderr)
+        bridge.shutdown()
+        return 1
+    view.show()
+    rc = app.exec_()
+    bridge.shutdown()
+    return rc
+
+
+if __name__ == '__main__':
+    sys.exit(main())

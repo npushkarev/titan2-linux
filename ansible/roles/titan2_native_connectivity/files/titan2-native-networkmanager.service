@@ -1,0 +1,22 @@
+# NetworkManager for the Wi-Fi station only (99-titan2-networkmanager.conf). The packaged NetworkManager.service stays
+# masked; this one has no default dependencies, like the other units of the small native boot.
+[Unit]
+Description=NetworkManager for the Titan 2 Wi-Fi station
+Documentation=man:NetworkManager(8)
+DefaultDependencies=no
+Conflicts=shutdown.target
+Before=shutdown.target
+After=dbus.service systemd-resolved.service titan2-native-lomiri.service
+BindsTo=dbus.service
+
+[Service]
+Type=dbus
+BusName=org.freedesktop.NetworkManager
+ExecReload=/usr/bin/busctl call org.freedesktop.NetworkManager /org/freedesktop/NetworkManager org.freedesktop.NetworkManager Reload u 0
+ExecStart=/usr/sbin/NetworkManager --no-daemon
+Restart=on-failure
+KillMode=process
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_DAC_OVERRIDE CAP_NET_RAW CAP_NET_BIND_SERVICE CAP_SETGID CAP_SETUID CAP_SYS_MODULE CAP_AUDIT_WRITE CAP_KILL CAP_SYS_CHROOT
+ProtectSystem=true
+ProtectHome=read-only
+LimitNOFILE=65536

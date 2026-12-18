@@ -1,0 +1,48 @@
+---
+native_dev_root: /var/lib/titan2-native-dev
+native_kernel_root: "{{ native_dev_root }}/{{ native_expected_release }}"
+# The built modules are not in Git. platform-driver/native-connectivity/kernel/build.sh makes them.
+native_connectivity_dir: "{{ lookup('env', 'HOME') }}/.cache/titan2-native/connectivity"
+# 13 modules, 0 undefined. Twelve are the reviewed build of 2026-11-06 (sources of caa4c7b, archive 934b57cf...).
+# conninfra.ko was rebuilt on 2026-11-07 against the R89 SDK with the compat header's zeroed wakeup sources, after
+# the NULL one oopsed conninfra's core thread on the first power-on, and t2-conn-plat.ko with power_down_left_on.
+native_connectivity_modules_sha256: 366c1af620d4ddeac5da75c30f2d3a93a8c7415c45c66427201262b7179a8f82
+# Each stage loads its modules in this order; modules already loaded are skipped.
+native_connectivity_stage: base
+# Parameters for t2-conn-plat: power_down_left_on=1 powers down a CONN the last boot left on instead of refusing.
+native_connectivity_plat_params: ""
+native_connectivity_stages:
+  # Files, units and NetworkManager only, nothing loaded: for a boot where t2-conn-plat refuses to load.
+  none: []
+  # M1: the rails, the CONN domain and MediaTek's platform layer. The chip stays off and no PMIC write is allowed.
+  base: [t2-conn-plat, connadp, connfem, conninfra]
+  # cfg80211 out of tree with the ml_priv union, and the /dev/wmtWifi switch.
+  wifi-core: [t2-conn-plat, connadp, connfem, conninfra, cfg80211, wmt_chrdev_wifi_connac2]
+  # gen4m on top. Loading it powers nothing: the chip waits for the NVRAM record and a "1" on /dev/wmtWifi.
+  wifi: [t2-conn-plat, connadp, connfem, conninfra, cfg80211, wmt_chrdev_wifi_connac2, wlan_drv_gen4m_6878]
+  # Everything, Bluetooth before Wi-Fi: gen4m switches Wi-Fi on only after a pre-calibration, and conninfra starts one
+  # only when both drivers have registered. bt_drv_6878 registers when it loads; it powers the radio only when
+  # /dev/stpbt is opened.
+  all: [t2-conn-plat, connadp, connfem, conninfra, kpp, ecc, ecdh_generic, bluetooth, hci_vhci, bt_drv_6878,
+        cfg80211, wmt_chrdev_wifi_connac2, wlan_drv_gen4m_6878]
+# The small files the drivers read from /lib/firmware, exactly stock's. conninfra.cfg must not set pre_cal_mode:
+# see platform-driver/native-connectivity/kernel/config.sh. conninfra reads it once, when it loads.
+native_connectivity_cfg:
+  BT_FW.cfg: 866a34127e749dd4703a06ba89692cc9a3a4ef976dbff0f99c560355bc975724
+  connfem.cfg: e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855
+  conninfra.cfg: 091dc20ecf0d7259140a8b07baec5ae672eb74df0d18370320665ff82822ef99
+  wifi.cfg: 39d1165f55d79cf8b1f8da880a50a82d83ee5c78838ee6cf8e1567d7b6ea201b
+# Powering the chip is a separate step: -e native_connectivity_wifi_power=on -e native_connectivity_power_confirmed=true,
+# only with the owner's yes. The NVRAM record is read from the modem's read-only mount and never written.
+native_connectivity_wifi_power: ""
+native_connectivity_power_confirmed: false
+native_connectivity_nvdata: /run/titan2-modem/ro/nvdata
+native_repo_root: "{{ playbook_dir }}/../.."
+# NetworkManager for wlan0 only, with the packaged units still masked: -e native_connectivity_networkmanager=true.
+native_connectivity_networkmanager: false
+# Add one WPA2 network from TITAN2_WIFI_SSID and TITAN2_WIFI_PSK on this computer: -e native_connectivity_wifi_network=true.
+native_connectivity_wifi_network: false
+# Load the modules and switch Wi-Fi on at every boot, with NetworkManager: -e native_connectivity_boot=true.
+native_connectivity_boot: false
+# Bluetooth through titan2-bt-bridge and BlueZ, now and at every boot: -e native_connectivity_bluetooth=true.
+native_connectivity_bluetooth: false

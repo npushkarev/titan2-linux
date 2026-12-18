@@ -1,0 +1,89 @@
+From ef177267fa30a5e6082a283615afb7b87b730ea5 Mon Sep 17 00:00:00 2001
+From: Nikita Pushkarev <nikita79194106849@gmail.com>
+Date: Fri, 18 Dec 2026 09:56:40 +0300
+Subject: [PATCH 1/2] dt-bindings: power: supply: add SinoWealth SH366100 fuel
+ gauge
+
+Add Device Tree binding documentation for the SinoWealth SH366100 I2C
+battery fuel gauge IC.
+
+Signed-off-by: Nikita Pushkarev <nikita79194106849@gmail.com>
+---
+ .../power/supply/sinowealth,sh366100.yaml     | 47 +++++++++++++++++++
+ MAINTAINERS                                   |  6 +++
+ 2 files changed, 53 insertions(+)
+ create mode 100644 Documentation/devicetree/bindings/power/supply/sinowealth,sh366100.yaml
+
+diff --git a/Documentation/devicetree/bindings/power/supply/sinowealth,sh366100.yaml b/Documentation/devicetree/bindings/power/supply/sinowealth,sh366100.yaml
+new file mode 100644
+index 0000000..07ee25b
+--- /dev/null
++++ b/Documentation/devicetree/bindings/power/supply/sinowealth,sh366100.yaml
+@@ -0,0 +1,47 @@
++# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
++%YAML 1.2
++---
++$id: http://devicetree.org/schemas/power/supply/sinowealth,sh366100.yaml#
++$schema: http://devicetree.org/meta-schemas/core.yaml#
++
++title: SinoWealth SH366100 I2C Battery Fuel Gauge
++
++maintainers:
++  - Nikita Pushkarev <nikita79194106849@gmail.com>
++
++description: |
++  The SinoWealth SH366100 is an I2C/SMBus lithium-ion battery fuel gauge IC
++  reporting voltage, average current, temperature, state of charge, remaining
++  capacity, full-charge capacity, design capacity, and cycle count.
++
++allOf:
++  - $ref: power-supply.yaml#
++
++properties:
++  compatible:
++    const: sinowealth,sh366100
++
++  reg:
++    maxItems: 1
++
++  monitored-battery: true
++  power-supplies: true
++
++required:
++  - compatible
++  - reg
++
++additionalProperties: false
++
++examples:
++  - |
++    i2c {
++        #address-cells = <1>;
++        #size-cells = <0>;
++
++        fuel-gauge@55 {
++            compatible = "sinowealth,sh366100";
++            reg = <0x55>;
++            monitored-battery = <&bat>;
++        };
++    };
+diff --git a/MAINTAINERS b/MAINTAINERS
+index 8014b9f..45d83ee 100644
+--- a/MAINTAINERS
++++ b/MAINTAINERS
+@@ -24828,6 +24828,12 @@ F:	Documentation/devicetree/bindings/display/simple-framebuffer.yaml
+ F:	drivers/video/fbdev/simplefb.c
+ F:	include/linux/platform_data/simplefb.h
+ 
++SINOWEALTH SH366100 FUEL GAUGE DRIVER
++M:	Nikita Pushkarev <nikita79194106849@gmail.com>
++L:	linux-pm@vger.kernel.org
++S:	Maintained
++F:	Documentation/devicetree/bindings/power/supply/sinowealth,sh366100.yaml
++
+ SIOX
+ M:	Thorsten Scherer <t.scherer@eckelmann.de>
+ R:	Pengutronix Kernel Team <kernel@pengutronix.de>
+-- 
+2.53.0
+

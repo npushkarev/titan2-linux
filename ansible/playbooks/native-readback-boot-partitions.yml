@@ -1,0 +1,51 @@
+---
+# Hash the boot partitions from the running kernel, read-only. Compare the result by hand with the
+# images you expect before any boot_a write. The capture stays on the build host and outside Git:
+#   ansible-playbook -i INVENTORY ansible/playbooks/native-readback-boot-partitions.yml \
+#     -e readback_capture=/absolute/private/path/capture.json
+- name: Read-only physical hashes of the boot partitions from the running kernel
+  hosts: native_ram
+  gather_facts: false
+  become: false
+  any_errors_fatal: true
+  vars:
+    ansible_ssh_retries: 0
+    ansible_ssh_use_tty: false
+  tasks:
+    - name: Refuse any other device or an unusable capture path
+      ansible.builtin.assert:
+        that:
+          - native_expected_serial is match('^TITAN2[0-9A-Za-z]+$')
+          - native_identity_command is string
+          - readback_capture is defined
+          - readback_capture is abs
+          - readback_capture is not exists
+    - name: Verify exact current device and kernel
+      ansible.builtin.raw: "{{ native_identity_command }}"
+      register: identity_result
+      changed_when: false
+      failed_when: identity_result.rc != 0 or 'NATIVE_RAM_SSH_IDENTITY_OK' not in identity_result.stdout
+      no_log: true
+    - name: Hash complete named partitions read-only
+      ansible.builtin.raw: |
+        set -eu
+        cat /proc/sys/kernel/random/boot_id
+        uname -r
+        for row in sdc35:boot_a sdc36:vendor_boot_a sdc38:dtbo_a sdc64:boot_b sdc65:vendor_boot_b; do
+          n=${row%%:*}; want=${row##*:}
+          grep -qx "PARTNAME=$want" "/sys/class/block/$n/uevent"
+          [ "$(cat "/sys/class/block/$n/ro")" = 1 ]
+          printf '%s %s sectors=%s ' "$want" "$n" "$(cat "/sys/class/block/$n/size")"
+          sha256sum "/dev/$n"
+        done
+        cat /proc/sys/kernel/random/boot_id
+      register: observed
+      changed_when: false
+      timeout: 300
+    - name: Keep the result on the build host only
+      ansible.builtin.copy:
+        content: "{{ observed | to_nice_json }}"
+        dest: "{{ readback_capture }}"
+        mode: '0600'
+        force: false
+      delegate_to: localhost

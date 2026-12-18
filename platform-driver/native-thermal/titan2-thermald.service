@@ -1,0 +1,22 @@
+[Unit]
+Description=Titan 2 CPU clock and heat guard
+DefaultDependencies=no
+Conflicts=shutdown.target
+Before=shutdown.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+ExecStartPre=-/usr/local/libexec/titan2-native/titan2-thermal-load
+ExecStart=/usr/local/sbin/titan2-thermald --a78-max 2500000 --demand
+# Runs after any end of the loop, a crash included, before the restart.
+ExecStopPost=/usr/local/sbin/titan2-thermald --safe
+Restart=always
+RestartSec=1
+# 78: wrong board or firmware. Nothing was written, restarting would not help.
+RestartPreventExitStatus=78
+OOMScoreAdjust=-1000
+CPUSchedulingPolicy=fifo
+CPUSchedulingPriority=20
+LimitMEMLOCK=infinity
+

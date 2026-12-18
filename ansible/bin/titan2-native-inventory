@@ -1,0 +1,195 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
+"""Write an Ansible inventory for whatever native boot the phone is running now.
+
+The SSH key and the pinned host key live in ~/.config/titan2-native, outside Git.
+The inventory pins the serial, kernel release and boot id it observed, so a reboot
+makes it refuse rather than act on an unknown system. Run this again after a reboot.
+Exit status 3 means no phone answered on any USB network interface.
+"""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import socket
+import subprocess
+import sys
+import uuid
+
+sys.dont_write_bytecode = True
+STATE = Path.home() / '.config/titan2-native'
+SERIAL = os.environ.get('TITAN2_DEVICE_SERIAL', '')
+SERIAL_NODE = '/sys/firmware/devicetree/base/unihertz,reviewed-device-serial'
+HOST = '169.254.62.208'
+PORT = 2222
+IP_BOUND_IF = 25  # <netinet/in.h> on Darwin
+SSH_ARGS = ['-F', '/dev/null', '-oBatchMode=yes', '-oIdentitiesOnly=yes', '-oStrictHostKeyChecking=yes',
+            '-oGlobalKnownHostsFile=/dev/null', '-oControlMaster=no', '-oControlPath=none',
+            '-oControlPersist=no', '-oConnectTimeout=5', '-oConnectionAttempts=1',
+            '-oPasswordAuthentication=no', '-oKbdInteractiveAuthentication=no',
+            '-oHostKeyAlgorithms=ssh-ed25519', '-oPubkeyAcceptedAlgorithms=ssh-ed25519']
+FACTS = ("import json,os,subprocess\n"
+         "wifi=None\n"
+         "try:\n"
+         " links=json.loads(subprocess.check_output(['ip','-j','-4','addr','show','dev','wlan0'],text=True))\n"
+         " wifi=next((a['local'] for l in links for a in l.get('addr_info',[]) if a.get('family')=='inet'),None)\n"
+         "except Exception: pass\n"
+         "print(json.dumps({'serial':open(%r,'rb').read().rstrip(bytes(1)).decode(),"
+         "'release':os.uname().release,'boot':open('/proc/sys/kernel/random/boot_id').read().strip(),"
+         "'pid1':open('/proc/1/comm').read().strip(),'wifi_host':wifi}))" % SERIAL_NODE)
+
+
+def link_local_interfaces():
+    if sys.platform.startswith('linux'):
+        # No ifconfig on Linux; iproute2 reports the same facts as JSON. UP with a link-local
+        # address is the Linux counterpart of "status: active" (carrier shows as LOWER_UP).
+        links = json.loads(subprocess.run(['ip', '-j', 'addr'], capture_output=True, text=True,
+                                          check=True).stdout)
+        return [link['ifname'] for link in links
+                if 'LOWER_UP' in link.get('flags', []) and any(
+                    a.get('family') == 'inet' and a.get('local', '').startswith('169.254.')
+                    for a in link.get('addr_info', []))]
+    text = subprocess.run(['/sbin/ifconfig'], capture_output=True, text=True, check=True).stdout
+    names = []
+    for block in re.split(r'(?m)^(?=\S)', text):
+        name = block.split(':', 1)[0]
+        if 'inet 169.254.' in block and 'status: active' in block:
+            names.append(name)
+    return names
+
+
+def answering_interface():
+    for name in link_local_interfaces():
+        probe = socket.socket()
+        probe.settimeout(3)
+        try:
+            if sys.platform.startswith('linux'):
+                probe.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, name.encode())
+            else:
+                probe.setsockopt(socket.IPPROTO_IP, IP_BOUND_IF, socket.if_nametoindex(name))
+            probe.connect((HOST, PORT))
+            if probe.recv(16).startswith(b'SSH-'):
+                return name
+        except OSError:
+            pass
+        finally:
+            probe.close()
+    return None
+
+
+def identity_command(serial, release, boot):
+    program = (
+        'import os,sys\n'
+        f'checks=[open({SERIAL_NODE!r},"rb").read()=={(serial + chr(0)).encode()!r},'
+        f'os.uname().release=={release!r},'
+        f'open("/proc/sys/kernel/random/boot_id").read().strip()=={boot!r},'
+        'open("/proc/1/comm").read().strip()=="systemd",'
+        'os.stat("/").st_ino==os.stat("/proc/1/root").st_ino]\n'
+        'sys.exit("phone identity differs: rerun titan2-native-inventory") if not all(checks) else None\n'
+        'print("NATIVE_RAM_SSH_IDENTITY_OK")\n')
+    return '/usr/bin/python3 -I -B -c ' + shlex.quote(program)
+
+
+def write_atomic(path, raw, mode=0o600):
+    temporary = path.with_suffix('.tmp')
+    temporary.write_bytes(raw)
+    os.chmod(temporary, mode)
+    os.replace(temporary, path)
+
+
+def saved_wifi_host(state):
+    vars_path = state / 'wifi-vars.json'
+    if vars_path.is_file():
+        try:
+            host = json.loads(vars_path.read_text()).get('ansible_host')
+            if isinstance(host, str) and host:
+                return host
+        except (OSError, ValueError):
+            pass
+    link_path = state / 'wifi-link'
+    if link_path.is_file():
+        for line in link_path.read_text().splitlines():
+            line = line.strip()
+            if line and line != HOST:
+                return line
+    return None
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--state', type=Path, default=STATE)
+    parser.add_argument('--wifi', nargs='?', const='', default=None, metavar='IP',
+                        help='connect over Wi-Fi instead of USB (defaults to saved wifi-vars.json IP)')
+    args = parser.parse_args()
+    key, known = args.state / 'id_ed25519', args.state / 'known_hosts'
+
+    if args.wifi is not None:
+        target_host = args.wifi or saved_wifi_host(args.state)
+        if not target_host:
+            print('No Wi-Fi IP provided and none saved in wifi-vars.json.', file=sys.stderr)
+            return 3
+        interface = 'wifi'
+        common = SSH_ARGS + ['-oUserKnownHostsFile=' + str(known),
+                             f'-oHostKeyAlias=[{HOST}]:{PORT}']
+    else:
+        interface = answering_interface()
+        if interface is None:
+            print('The phone does not answer SSH on any active USB network interface.', file=sys.stderr)
+            return 3
+        target_host = HOST
+        common = SSH_ARGS + ['-oUserKnownHostsFile=' + str(known), '-oBindInterface=' + interface]
+
+    observed = subprocess.run(['/usr/bin/ssh', *common, '-i', str(key), '-p', str(PORT), 'root@' + target_host,
+                               '/usr/bin/python3 -I -B -c ' + shlex.quote(FACTS)],
+                              capture_output=True, text=True, timeout=30, check=True)
+    facts = json.loads(observed.stdout)
+    serial = facts['serial']
+    serial_ok = (serial == SERIAL) if SERIAL else bool(re.fullmatch(r'TITAN2[0-9A-Za-z]+', serial))
+    if not serial_ok or facts['pid1'] != 'systemd':
+        print('A different device or system answered; nothing written.', file=sys.stderr)
+        return 4
+    if not re.fullmatch(r'7\.2\.0-native-t2-[A-Za-z0-9-]+', facts['release']):
+        print('Unexpected kernel release; nothing written.', file=sys.stderr)
+        return 4
+    str(uuid.UUID(facts['boot']))
+
+    host = {
+        'ansible_connection': 'ssh', 'ansible_host': target_host, 'ansible_port': PORT, 'ansible_user': 'root',
+        'ansible_pipelining': True, 'ansible_python_interpreter': '/usr/bin/python3',
+        'ansible_remote_tmp': '/run/titan2-ansible-tmp',
+        'ansible_ssh_args': '-oControlMaster=no -oControlPath=none -oControlPersist=no',
+        'ansible_ssh_common_args': shlex.join(common),
+        'ansible_ssh_private_key_file': str(key), 'ansible_ssh_use_tty': False,
+        'native_expected_BOOT': facts['boot'], 'native_expected_python': 'any',
+        'native_expected_release': facts['release'], 'native_expected_serial': serial,
+        'native_identity_command': identity_command(serial, facts['release'], facts['boot']),
+        'native_python_available': True,
+    }
+    inventory = {'all': {'children': {'native_ram': {'hosts': {'titan2_native_ram': host}}}}}
+    raw = json.dumps(inventory, indent=1, sort_keys=True).encode() + b'\n'
+    path = args.state / 'inventory.json'
+    write_atomic(path, raw)
+
+    wifi_host = facts.get('wifi_host')
+    if isinstance(wifi_host, str) and re.fullmatch(r'\d+(?:\.\d+){3}', wifi_host):
+        wifi_common = SSH_ARGS + ['-oUserKnownHostsFile=' + str(known),
+                                  f'-oHostKeyAlias=[{HOST}]:{PORT}']
+        wifi_vars = {'ansible_host': wifi_host, 'ansible_ssh_common_args': shlex.join(wifi_common)}
+        write_atomic(args.state / 'wifi-vars.json',
+                     (json.dumps(wifi_vars, sort_keys=True) + '\n').encode())
+        write_atomic(args.state / 'wifi-link', f'{wifi_host}\n{HOST}\n'.encode())
+
+    out = {'inventory': str(path), 'sha256': hashlib.sha256(raw).hexdigest(),
+           'known_hosts_sha256': hashlib.sha256(known.read_bytes()).hexdigest(),
+           'interface': interface, 'release': facts['release'], 'boot': facts['boot']}
+    if wifi_host:
+        out['wifi_host'] = wifi_host
+    print(json.dumps(out))
+    return 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

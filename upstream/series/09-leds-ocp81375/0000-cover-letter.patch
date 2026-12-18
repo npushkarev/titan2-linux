@@ -1,0 +1,32 @@
+From d3aa65f083f4e90d384b8d630dc2382c90fbb545 Mon Sep 17 00:00:00 2001
+From: Nikita Pushkarev <nikita79194106849@gmail.com>
+Date: Fri, 18 Dec 2026 15:30:31 +0300
+Subject: [PATCH 0/2] leds: add Orient Chip OCP81375 dual-channel I2C LED driver
+
+This series adds Device Tree bindings and a mainline Linux LED driver
+for the Orient Chip OCP81375 dual-channel I2C LED controller (LM3644-
+compatible register interface, device ID 0x3a), verified on Unihertz
+Titan 2 (MediaTek MT6878) hardware:
+
+1. Device Tree binding schema (ocs,ocp81375.yaml), validated with
+   dt-doc-validate and dt-validate.
+2. I2C regmap torch LED driver (leds-ocp81375.c) supporting dual
+   independent channels, led-max-microamp current scaling, optional
+   HWEN enable GPIO power gating, Kconfig, Makefile, and MAINTAINERS.
+
+Nikita Pushkarev (2):
+  dt-bindings: leds: add Orient Chip OCP81375 LED driver
+  leds: ocp81375: add Orient Chip OCP81375 I2C torch LED driver
+
+ .../bindings/leds/ocs,ocp81375.yaml           |  83 +++++
+ MAINTAINERS                                   |   7 +
+ drivers/leds/Kconfig                          |  12 +
+ drivers/leds/Makefile                         |   1 +
+ drivers/leds/leds-ocp81375.c                  | 301 ++++++++++++++++++
+ 5 files changed, 404 insertions(+)
+ create mode 100644 Documentation/devicetree/bindings/leds/ocs,ocp81375.yaml
+ create mode 100644 drivers/leds/leds-ocp81375.c
+
+-- 
+2.53.0
+

@@ -1,0 +1,4 @@
+---
+native_timezone: Europe/Moscow
+native_builder_image: telefon-native-arm64-kernel-builder:20261107-r4
+native_tools_dir: "{{ lookup('env', 'HOME') }}/.cache/titan2-native/tools"

@@ -1,0 +1,694 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""Titan 2 Power & Hardware Control Center for Lomiri."""
+import glob
+import json
+import os
+import subprocess
+import sys
+
+QML = '/usr/local/share/titan2-power/Main.qml'
+HELPER = '/usr/local/sbin/titan2-power-profile'
+TORCH = '/usr/local/sbin/titan2-torch'
+HW_CTL = '/usr/local/sbin/titan2-hw-ctl'
+CHARGER_STATE = '/run/titan2-charger.json'
+REAR_STATE = '/run/titan2-rear-state.json'
+REAR_CONFIG = '/etc/titan2-rear.json'
+AUTOBRIGHTNESS_STATE = '/var/lib/titan2-native/autobrightness'
+SIDE_KEY_STATE = '/var/lib/titan2-native/side-key'
+KBD_LED = '/sys/class/leds/titan2::kbd_backlight/brightness'
+GPU_IDLE = '/sys/module/titan2_gpueb/parameters/idle_power_off'
+GPU_ON = '/sys/module/titan2_gpueb/parameters/gpu_on'
+RTC_TIME = '/sys/class/rtc/rtc0/time'
+RTC_DATE = '/sys/class/rtc/rtc0/date'
+
+PROFILES = ('eco', 'balanced', 'performance')
+REAR_PAGES = ('clock', 'power', 'tools', 'pattern')
+REAR_TIMEOUTS = (10, 15, 30, 60)
+SIDE_KEY_ACTIONS = ('torch', 'rear', 'none')
+SCHEMA = 'com.lomiri.touch.system'
+SCREEN_ON = {'activity-timeout': '0', 'dim-timeout': '0'}
+SCREEN_AUTO = {'activity-timeout': '60', 'dim-timeout': '45'}
+STATUS_RU = {
+    'Charging': 'Зарядка',
+    'Discharging': 'Разряд',
+    'Full': 'Заряжена',
+    'Not charging': 'Не заряжается',
+}
+
+
+def run(*argv):
+    done = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          timeout=15, check=False)
+    return done.returncode, done.stdout.decode('utf-8', 'replace').strip(), done.stderr.decode('utf-8', 'replace').strip()
+
+
+def _read_text(path):
+    try:
+        with open(path) as stream:
+            return stream.read().strip()
+    except OSError:
+        return ''
+
+
+def read_profile():
+    code, out, _ = run(HELPER, 'get')
+    return out if code == 0 and out in PROFILES else 'performance'
+
+
+def write_profile(name):
+    if name not in PROFILES:
+        return 'unknown profile'
+    code, _, err = run('sudo', '-n', HELPER, 'set', name)
+    return '' if code == 0 else (err or 'не удалось сменить режим')
+
+
+def screen_stays_on():
+    code, out, _ = run('gsettings', 'get', SCHEMA, 'activity-timeout')
+    return code == 0 and out.split()[-1] == '0'
+
+
+def set_screen_stays_on(on):
+    for key, value in (SCREEN_ON if on else SCREEN_AUTO).items():
+        code, _, err = run('gsettings', 'set', SCHEMA, key, value)
+        if code != 0:
+            return err or 'не удалось сохранить настройку экрана'
+    return ''
+
+
+def read_als_available():
+    for path in glob.glob('/sys/bus/iio/devices/iio:device*/name'):
+        if _read_text(path) == 'titan2-als':
+            return True
+    return False
+
+
+def read_autobrightness():
+    return _read_text(AUTOBRIGHTNESS_STATE) == '1'
+
+
+def set_autobrightness(on):
+    code, _, err = run('sudo', '-n', HW_CTL, 'autobrightness', '1' if on else '0')
+    return '' if code == 0 else (err or 'не удалось переключить автояркость')
+
+
+def read_side_key_action():
+    val = _read_text(SIDE_KEY_STATE)
+    return val if val in SIDE_KEY_ACTIONS else 'torch'
+
+
+def set_side_key_action(action):
+    if action not in SIDE_KEY_ACTIONS:
+        return 'неизвестное действие'
+    code, _, err = run('sudo', '-n', HW_CTL, 'side-key', 'set', action)
+    return '' if code == 0 else (err or 'не удалось сохранить действие боковой кнопки')
+
+
+def torch_is_on():
+    led = '/sys/class/leds/titan2:torch/brightness'
+    if os.path.exists(led):
+        try:
+            return int(_read_text(led)) > 0
+        except ValueError:
+            pass
+    code, out, _ = run('sudo', '-n', TORCH, 'status')
+    return code == 0 and out == 'on'
+
+
+def set_torch(on):
+    code, _, err = run('sudo', '-n', TORCH, 'on' if on else 'off')
+    return '' if code == 0 else (err or 'фонарик не ответил')
+
+
+def read_kbd_brightness():
+    try:
+        return max(0, min(255, int(_read_text(KBD_LED))))
+    except ValueError:
+        return 0
+
+
+def set_kbd_brightness(val):
+    code, _, err = run('sudo', '-n', HW_CTL, 'kbd-backlight', str(max(0, min(255, int(val)))))
+    return '' if code == 0 else (err or 'не удалось изменить подсветку клавиатуры')
+
+
+def pulse_vibrator(ms=200):
+    code, _, err = run('sudo', '-n', HW_CTL, 'vibrate', str(ms))
+    return '' if code == 0 else (err or 'вибромотор не ответил')
+
+
+def read_rtc_summary():
+    d = _read_text(RTC_DATE)
+    t = _read_text(RTC_TIME)
+    if d and t:
+        return f'{d} {t} UTC (MT6685 /dev/rtc0)'
+    return 'RTC недоступен'
+
+
+def sync_rtc():
+    code, _, err = run('sudo', '-n', HW_CTL, 'rtc-sync')
+    return '' if code == 0 else (err or 'не удалось синхронизировать RTC')
+
+
+def read_gpu_idle():
+    return _read_text(GPU_IDLE) == 'Y'
+
+
+def read_gpu_summary():
+    idle = _read_text(GPU_IDLE) == 'Y'
+    on = _read_text(GPU_ON) == 'Y'
+    if not os.path.exists(GPU_IDLE):
+        return 'Mali-G615: модуль не загружен'
+    state = 'активен' if on else 'спит (энергосбережение)'
+    return f'Mali-G615 · сейчас: {state}' + ('' if idle else ' · автосон выкл.')
+
+
+def set_gpu_idle(enabled):
+    code, _, err = run('sudo', '-n', HW_CTL, 'gpu-idle', '1' if enabled else '0')
+    return '' if code == 0 else (err or 'не удалось переключить энергосбережение GPU')
+
+
+def read_rear_info():
+    cfg = {'enabled': True, 'quiet_enabled': False, 'brightness': 180, 'timeout_s': 15,
+           'page': 'clock', 'awake': False, 'frames': ''}
+    for path in (REAR_CONFIG, REAR_STATE):
+        try:
+            with open(path) as stream:
+                data = json.load(stream)
+            if isinstance(data, dict):
+                cfg.update(data)
+        except (OSError, ValueError):
+            pass
+    return cfg
+
+
+def set_rear_quiet(enabled):
+    code, _, err = run('sudo', '-n', HW_CTL, 'rear-quiet', '1' if enabled else '0')
+    return '' if code == 0 else (err or 'задний экран не ответил')
+
+
+def apply_rear_set(enabled, brightness, timeout_s, page):
+    code, _, err = run('sudo', '-n', HW_CTL, 'rear-set',
+                       '1' if enabled else '0', str(int(brightness)), str(int(timeout_s)), str(page))
+    return '' if code == 0 else (err or 'задний экран не ответил')
+
+
+def rear_action(action):
+    code, _, err = run('sudo', '-n', HW_CTL, 'rear', action)
+    return '' if code == 0 else (err or 'задний экран не ответил')
+
+
+def set_headset_mode(mode):
+    code, _, err = run('sudo', '-n', HW_CTL, 'headset', mode)
+    return '' if code == 0 else (err or 'не удалось переключить ET7480')
+
+
+def read_volume_pct():
+    code, out, _ = run('wpctl', 'get-volume', '@DEFAULT_AUDIO_SINK@')
+    if code == 0:
+        for tok in out.split():
+            try:
+                return max(0, min(100, round(float(tok) * 100)))
+            except ValueError:
+                continue
+    return 70
+
+
+def set_volume_pct(pct):
+    val = max(0, min(100, int(pct))) / 100.0
+    run('wpctl', 'set-mute', '@DEFAULT_AUDIO_SINK@', '0')
+    code, _, err = run('wpctl', 'set-volume', '@DEFAULT_AUDIO_SINK@', f'{val:.2f}')
+    return '' if code == 0 else (err or 'не удалось изменить громкость')
+
+
+def hottest():
+    values = []
+    try:
+        lvts = int(_read_text('/sys/devices/platform/titan2-thermal/temp_max_mc'))
+        if 0 < lvts < 150000:
+            values.append(lvts)
+    except ValueError:
+        pass
+    for path in glob.glob('/sys/class/thermal/thermal_zone*/temp'):
+        try:
+            value = int(_read_text(path))
+        except ValueError:
+            continue
+        if 0 < value < 150000:
+            values.append(value)
+    if values:
+        return round(max(values) / 1000)
+    try:
+        with open(CHARGER_STATE) as stream:
+            tjc = (json.load(stream).get('adc') or {}).get('temp_jc_c')
+        if tjc is not None and 0 < float(tjc) < 150:
+            return round(float(tjc))
+    except (OSError, ValueError, TypeError):
+        pass
+    return -1
+
+
+def read_battery_summary():
+    for base in sorted(glob.glob('/sys/class/power_supply/*')):
+        if _read_text(os.path.join(base, 'type')) != 'Battery':
+            continue
+        cap = _read_text(os.path.join(base, 'capacity'))
+        status = _read_text(os.path.join(base, 'status'))
+        cur = _read_text(os.path.join(base, 'current_now'))
+        volt = _read_text(os.path.join(base, 'voltage_now'))
+        temp = _read_text(os.path.join(base, 'temp'))
+        parts = []
+        if cap:
+            parts.append(f'{cap}%')
+        if status:
+            parts.append(STATUS_RU.get(status, status))
+        try:
+            ma = int(cur) // 1000
+            parts.append(f'{ma:+d} мА')
+        except ValueError:
+            ma = None
+        try:
+            v = int(volt) / 1_000_000
+            parts.append(f'{v:.2f} В')
+            if ma is not None:
+                parts.append(f'{abs(ma * v) / 1000.0:.1f} Вт')
+        except ValueError:
+            pass
+        try:
+            tc = int(temp) / 10.0
+            parts.append(f'{tc:.1f} °C')
+        except ValueError:
+            pass
+        if parts:
+            return ' · '.join(parts)
+    return ''
+
+
+def read_battery_health():
+    for base in sorted(glob.glob('/sys/class/power_supply/*')):
+        if _read_text(os.path.join(base, 'type')) != 'Battery':
+            continue
+        parts = []
+        try:
+            full = int(_read_text(os.path.join(base, 'charge_full'))) // 1000
+            des = int(_read_text(os.path.join(base, 'charge_full_design'))) // 1000
+            if full > 0 and des > 0:
+                parts.append(f'Ресурс: {full} / {des} мА·ч ({round(100 * full / des)}%)')
+        except ValueError:
+            pass
+        try:
+            cyc = int(_read_text(os.path.join(base, 'cycle_count')))
+            parts.append(f'{cyc} циклов')
+        except ValueError:
+            pass
+        if parts:
+            return ' · '.join(parts)
+    return ''
+
+
+def read_sensors_summary(sample=False):
+    status_txt = _read_text('/sys/devices/platform/titan2-scp-sensors/status')
+    if not status_txt:
+        return 'SCP SensorHub не загружен'
+    if not sample:
+        count = ''
+        for tok in status_txt.split():
+            if tok.startswith('sensors='):
+                count = tok.split('=', 1)[1]
+        return f'SCP SensorHub активен ({count or "?"} датчиков) · нажмите «Считать датчики»'
+
+    lines = []
+    for base in sorted(glob.glob('/sys/bus/iio/devices/iio:device*')):
+        name = _read_text(os.path.join(base, 'name'))
+        try:
+            if name == 'titan2-accel':
+                x = int(_read_text(os.path.join(base, 'in_accel_x_raw'))) / 1000.0
+                y = int(_read_text(os.path.join(base, 'in_accel_y_raw'))) / 1000.0
+                z = int(_read_text(os.path.join(base, 'in_accel_z_raw'))) / 1000.0
+                lines.append(f'Аксель: {x:+.2f}, {y:+.2f}, {z:+.2f} м/с²')
+            elif name == 'titan2-gyro':
+                x = int(_read_text(os.path.join(base, 'in_anglvel_x_raw'))) / 1e6
+                y = int(_read_text(os.path.join(base, 'in_anglvel_y_raw'))) / 1e6
+                z = int(_read_text(os.path.join(base, 'in_anglvel_z_raw'))) / 1e6
+                lines.append(f'Гиро: {x:+.3f}, {y:+.3f}, {z:+.3f} рад/с')
+            elif name == 'titan2-magn':
+                x = int(_read_text(os.path.join(base, 'in_magn_x_raw'))) / 1000.0
+                y = int(_read_text(os.path.join(base, 'in_magn_y_raw'))) / 1000.0
+                z = int(_read_text(os.path.join(base, 'in_magn_z_raw'))) / 1000.0
+                lines.append(f'Компас: {x:+.1f}, {y:+.1f}, {z:+.1f} мкТл')
+            elif name == 'titan2-als':
+                lux = int(_read_text(os.path.join(base, 'in_illuminance_raw')))
+                lines.append(f'Свет: {lux} лк')
+            elif name == 'titan2-proximity':
+                raw = int(_read_text(os.path.join(base, 'in_proximity_raw')))
+                lines.append('Приближение: рядом' if raw >= 50 else 'Приближение: далеко')
+            elif name == 'titan2-gravity':
+                x = int(_read_text(os.path.join(base, 'in_gravity_x_raw'))) / 1000.0
+                y = int(_read_text(os.path.join(base, 'in_gravity_y_raw'))) / 1000.0
+                z = int(_read_text(os.path.join(base, 'in_gravity_z_raw'))) / 1000.0
+                lines.append(f'Гравитация: {x:+.2f}, {y:+.2f}, {z:+.2f} м/с²')
+            elif name == 'titan2-linear-accel':
+                x = int(_read_text(os.path.join(base, 'in_accel_x_raw'))) / 1000.0
+                y = int(_read_text(os.path.join(base, 'in_accel_y_raw'))) / 1000.0
+                z = int(_read_text(os.path.join(base, 'in_accel_z_raw'))) / 1000.0
+                lines.append(f'Лин. ускор.: {x:+.2f}, {y:+.2f}, {z:+.2f} м/с²')
+            elif name == 'titan2-rotvec':
+                q0 = int(_read_text(os.path.join(base, 'in_rot0_raw'))) / 1e6
+                q1 = int(_read_text(os.path.join(base, 'in_rot1_raw'))) / 1e6
+                q2 = int(_read_text(os.path.join(base, 'in_rot2_raw'))) / 1e6
+                q3 = int(_read_text(os.path.join(base, 'in_rot3_raw'))) / 1e6
+                lines.append(f'Ориентация: ({q0:+.2f}, {q1:+.2f}, {q2:+.2f}, {q3:+.2f})')
+            elif name == 'titan2-step-counter':
+                steps = int(_read_text(os.path.join(base, 'in_steps_input')))
+                lines.append(f'Шаги: {steps}')
+        except ValueError:
+            continue
+    return '\n'.join(lines) if lines else 'Датчики IIO не ответили'
+
+
+def read_charger_summary():
+    try:
+        with open(CHARGER_STATE) as stream:
+            data = json.load(stream)
+    except (OSError, ValueError):
+        return ''
+    if not data.get('usb_present'):
+        return 'Кабель не подключён'
+    parts = []
+    pd = data.get('pd') or {}
+    contract = pd.get('contract')
+    typec = data.get('typec') or {}
+    if pd.get('active') and contract:
+        v = contract['voltage_mv'] / 1000.0
+        a = contract['current_ma'] / 1000.0
+        w = (contract['voltage_mv'] * contract['current_ma']) / 1_000_000.0
+        parts.append(f'USB-PD {v:.1f} В / {a:.1f} А ({w:.0f} Вт)')
+    elif typec.get('rp_ma', 0) >= 1500:
+        parts.append(f"USB-C {typec['rp_ma'] / 1000.0:.1f} А")
+    else:
+        port = data.get('port', '')
+        parts.append(f'USB ({port})' if port and port != 'none' else 'USB')
+    adc = data.get('adc') or {}
+    if adc.get('vbus_mv'):
+        parts.append(f"VBUS {adc['vbus_mv'] / 1000.0:.2f} В")
+    if adc.get('ibus_ma') is not None:
+        parts.append(f"вход {round(adc['ibus_ma'])} мА")
+    limit_ma = data.get('input_limit_ma')
+    if limit_ma:
+        parts.append(f'лимит {limit_ma} мА')
+    return ' · '.join(parts)
+
+
+def main():
+    from PyQt5.QtCore import QObject, QUrl, pyqtProperty, pyqtSignal, pyqtSlot
+    from PyQt5.QtGui import QGuiApplication
+    from PyQt5.QtQuick import QQuickView
+
+    app = QGuiApplication(sys.argv)
+    app.setDesktopFileName('titan2-power')
+
+    class Bridge(QObject):
+        changed = pyqtSignal()
+        notice = pyqtSignal(str, arguments=['text'])
+
+        def __init__(self):
+            super().__init__()
+            self._profile = read_profile()
+            self._screen = screen_stays_on()
+            self._als_ok = read_als_available()
+            self._auto_bright = read_autobrightness()
+            self._side_key = read_side_key_action()
+            self._torch = torch_is_on()
+            self._kbd = read_kbd_brightness()
+            self._gpu_idle = read_gpu_idle()
+            self._rear = read_rear_info()
+            self._vol = read_volume_pct()
+            self._sensors = read_sensors_summary(sample=False)
+
+        @pyqtProperty(bool, notify=changed)
+        def torchOn(self):
+            return self._torch
+
+        @pyqtSlot(bool)
+        def setTorch(self, on):
+            err = set_torch(on)
+            self._torch = torch_is_on()
+            if err:
+                self.notice.emit(err)
+            self.changed.emit()
+
+        @pyqtProperty(int, notify=changed)
+        def profileIndex(self):
+            return PROFILES.index(self._profile)
+
+        @pyqtProperty(bool, notify=changed)
+        def screenStaysOn(self):
+            return self._screen
+
+        @pyqtProperty(bool, notify=changed)
+        def alsAvailable(self):
+            return self._als_ok
+
+        @pyqtProperty(bool, notify=changed)
+        def autoBrightness(self):
+            return self._auto_bright
+
+        @pyqtProperty(int, notify=changed)
+        def sideKeyIndex(self):
+            return SIDE_KEY_ACTIONS.index(self._side_key) if self._side_key in SIDE_KEY_ACTIONS else 0
+
+        @pyqtProperty(int, notify=changed)
+        def temperature(self):
+            return hottest()
+
+        @pyqtProperty(str, notify=changed)
+        def batterySummary(self):
+            return read_battery_summary()
+
+        @pyqtProperty(str, notify=changed)
+        def batteryHealth(self):
+            return read_battery_health()
+
+        @pyqtProperty(str, notify=changed)
+        def chargerSummary(self):
+            return read_charger_summary()
+
+        @pyqtProperty(bool, notify=changed)
+        def gpuIdleOn(self):
+            return self._gpu_idle
+
+        @pyqtProperty(str, notify=changed)
+        def gpuSummary(self):
+            return read_gpu_summary()
+
+        @pyqtProperty(int, notify=changed)
+        def kbdBrightness(self):
+            return self._kbd
+
+        @pyqtProperty(str, notify=changed)
+        def rtcSummary(self):
+            return read_rtc_summary()
+
+        @pyqtProperty(str, notify=changed)
+        def sensorsSummary(self):
+            return self._sensors
+
+        @pyqtSlot()
+        def sampleSensors(self):
+            self._sensors = read_sensors_summary(sample=True)
+            self.changed.emit()
+
+        @pyqtProperty(int, notify=changed)
+        def volumePct(self):
+            return self._vol
+
+        @pyqtProperty(bool, notify=changed)
+        def rearEnabled(self):
+            return bool(self._rear.get('enabled', True))
+
+        @pyqtProperty(bool, notify=changed)
+        def rearQuiet(self):
+            return bool(self._rear.get('quiet_enabled', False))
+
+        @pyqtProperty(int, notify=changed)
+        def rearBrightness(self):
+            return int(self._rear.get('brightness', 180))
+
+        @pyqtProperty(int, notify=changed)
+        def rearPageIndex(self):
+            p = self._rear.get('page', 'clock')
+            return REAR_PAGES.index(p) if p in REAR_PAGES else 0
+
+        @pyqtProperty(int, notify=changed)
+        def rearTimeoutIndex(self):
+            t = int(self._rear.get('timeout_s', 15))
+            return REAR_TIMEOUTS.index(t) if t in REAR_TIMEOUTS else 1
+
+        @pyqtProperty(str, notify=changed)
+        def rearSummary(self):
+            st = 'включён' if self._rear.get('awake') else 'спит'
+            if not self._rear.get('enabled', True):
+                st = 'выключен'
+            fr = self._rear.get('frames', '')
+            return f"CO5300 OLED · {st}" + (f" · кадры: {fr.split()[0]}" if fr else '')
+
+        @pyqtSlot(int)
+        def pickProfile(self, index):
+            if not 0 <= index < len(PROFILES) or PROFILES[index] == self._profile:
+                return
+            err = write_profile(PROFILES[index])
+            self._profile = read_profile()
+            if err:
+                self.notice.emit(err)
+            self.changed.emit()
+
+        @pyqtSlot(bool)
+        def keepScreenOn(self, on):
+            if on == self._screen:
+                return
+            err = set_screen_stays_on(on)
+            self._screen = screen_stays_on()
+            if err:
+                self.notice.emit(err)
+            self.changed.emit()
+
+        @pyqtSlot(bool)
+        def setAutoBrightness(self, on):
+            err = set_autobrightness(on)
+            self._auto_bright = read_autobrightness()
+            if err:
+                self.notice.emit(err)
+            self.changed.emit()
+
+        @pyqtSlot(int)
+        def pickSideKey(self, idx):
+            if not 0 <= idx < len(SIDE_KEY_ACTIONS):
+                return
+            err = set_side_key_action(SIDE_KEY_ACTIONS[idx])
+            self._side_key = read_side_key_action()
+            if err:
+                self.notice.emit(err)
+            self.changed.emit()
+
+        @pyqtSlot(bool)
+        def setGpuIdle(self, on):
+            err = set_gpu_idle(on)
+            self._gpu_idle = read_gpu_idle()
+            if err:
+                self.notice.emit(err)
+            self.changed.emit()
+
+        @pyqtSlot(int)
+        def setKbdBrightness(self, val):
+            err = set_kbd_brightness(val)
+            self._kbd = read_kbd_brightness()
+            if err:
+                self.notice.emit(err)
+            self.changed.emit()
+
+        @pyqtSlot()
+        def testVibrate(self):
+            err = pulse_vibrator(220)
+            self.notice.emit(err or 'Виброимпульс 220 мс отправлен')
+
+        @pyqtSlot()
+        def syncRtcNow(self):
+            err = sync_rtc()
+            self.notice.emit(err or 'Аппаратные часы MT6685 RTC синхронизированы')
+            self.changed.emit()
+
+        @pyqtSlot(int)
+        def setVolume(self, pct):
+            err = set_volume_pct(pct)
+            self._vol = read_volume_pct()
+            if err:
+                self.notice.emit(err)
+            self.changed.emit()
+
+        @pyqtSlot(str)
+        def setHeadsetMode(self, mode):
+            err = set_headset_mode(mode)
+            self.notice.emit(err or f'Аудиоключ ET7480 переключён в режим {mode.upper()}')
+
+        @pyqtSlot(bool)
+        def setRearEnabled(self, on):
+            err = apply_rear_set(on, self.rearBrightness, REAR_TIMEOUTS[self.rearTimeoutIndex],
+                                 REAR_PAGES[self.rearPageIndex])
+            self._rear = read_rear_info()
+            if err:
+                self.notice.emit(err)
+            self.changed.emit()
+
+        @pyqtSlot(bool)
+        def setRearQuiet(self, on):
+            err = set_rear_quiet(on)
+            self._rear = read_rear_info()
+            if err:
+                self.notice.emit(err)
+            self.changed.emit()
+
+        @pyqtSlot(int)
+        def setRearBrightness(self, val):
+            err = apply_rear_set(self.rearEnabled, val, REAR_TIMEOUTS[self.rearTimeoutIndex],
+                                 REAR_PAGES[self.rearPageIndex])
+            self._rear = read_rear_info()
+            if err:
+                self.notice.emit(err)
+            self.changed.emit()
+
+        @pyqtSlot(int)
+        def pickRearPage(self, idx):
+            if not 0 <= idx < len(REAR_PAGES):
+                return
+            err = apply_rear_set(True, self.rearBrightness, REAR_TIMEOUTS[self.rearTimeoutIndex],
+                                 REAR_PAGES[idx])
+            self._rear = read_rear_info()
+            if err:
+                self.notice.emit(err)
+            self.changed.emit()
+
+        @pyqtSlot(int)
+        def pickRearTimeout(self, idx):
+            if not 0 <= idx < len(REAR_TIMEOUTS):
+                return
+            err = apply_rear_set(self.rearEnabled, self.rearBrightness, REAR_TIMEOUTS[idx],
+                                 REAR_PAGES[self.rearPageIndex])
+            self._rear = read_rear_info()
+            if err:
+                self.notice.emit(err)
+            self.changed.emit()
+
+        @pyqtSlot(str)
+        def rearCmd(self, action):
+            err = rear_action(action)
+            self._rear = read_rear_info()
+            if err:
+                self.notice.emit(err)
+            self.changed.emit()
+
+        @pyqtSlot()
+        def refresh(self):
+            self._als_ok = read_als_available()
+            self._auto_bright = read_autobrightness()
+            self._side_key = read_side_key_action()
+            self._torch = torch_is_on()
+            self._kbd = read_kbd_brightness()
+            self._gpu_idle = read_gpu_idle()
+            self._rear = read_rear_info()
+            self._vol = read_volume_pct()
+            self._sensors = read_sensors_summary(sample=False)
+            self.changed.emit()
+
+    bridge = Bridge()
+    view = QQuickView()
+    view.setResizeMode(QQuickView.SizeRootObjectToView)
+    view.rootContext().setContextProperty('power', bridge)
+    view.setSource(QUrl.fromLocalFile(QML))
+    if view.status() != QQuickView.Ready:
+        return 1
+    view.show()
+    return app.exec_()
+
+
+if __name__ == '__main__':
+    sys.exit(main())

@@ -1,0 +1,13 @@
+---
+# Installs the sound modules and the call audio service on the native root. Nothing here touches the boot partition or
+# the modem's partitions. Sound starts with the next boot.
+- name: Install Titan 2 sound on the native root
+  hosts: native_ram
+  gather_facts: false
+  become: false
+  any_errors_fatal: true
+  vars:
+    ansible_ssh_retries: 0
+    ansible_ssh_use_tty: false
+  roles:
+    - titan2_native_audio

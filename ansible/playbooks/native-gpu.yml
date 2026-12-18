@@ -1,0 +1,85 @@
+---
+# Build and install the Mali-G615 GPU kernel modules (titan2-gpueb + titan2-panthor + helpers)
+# on native Titan 2 R89. Set -e native_gpu_reload=true to restart Lomiri and reload GPU modules live.
+- name: Build and install Titan 2 GPU kernel modules
+  hosts: native_ram
+  gather_facts: false
+  become: false
+  any_errors_fatal: true
+  vars:
+    native_repo_root: "{{ playbook_dir }}/../.."
+    native_gpu_reload: false
+    native_gpu_skip_build: false
+  tasks:
+    - name: Refuse any other device
+      ansible.builtin.assert:
+        that:
+          - native_expected_serial is match('^TITAN2[0-9A-Za-z]+$')
+          - native_identity_command is string
+    - name: Check device identity
+      ansible.builtin.raw: "{{ native_identity_command }}"
+      register: native_gpu_identity
+      changed_when: false
+      failed_when: >-
+        native_gpu_identity.rc != 0 or
+        'NATIVE_RAM_SSH_IDENTITY_OK' not in native_gpu_identity.stdout
+      no_log: true
+    - name: Build GPU modules against running kernel SDK
+      when: not (native_gpu_skip_build | bool)
+      delegate_to: localhost
+      ansible.builtin.command:
+        argv:
+          - "{{ native_repo_root }}/ansible/bin/titan2-native-build"
+          - "{{ native_expected_release }}"
+          - titan2-gpu
+          - "{{ lookup('env', 'HOME') }}/.cache/titan2-native/{{ native_expected_release }}/titan2-gpu"
+          - "{{ native_repo_root }}/platform-driver/native-gpu/module"
+      changed_when: true
+    - name: Ensure GPU module directory exists
+      ansible.builtin.file:
+        path: "/var/lib/titan2-native-dev/{{ native_expected_release }}/work/titan2-gpu"
+        state: directory
+        mode: '0700'
+    - name: Upload built GPU kernel modules
+      ansible.builtin.copy:
+        src: "{{ lookup('env', 'HOME') }}/.cache/titan2-native/{{ native_expected_release }}/titan2-gpu/{{ item }}"
+        dest: "/var/lib/titan2-native-dev/{{ native_expected_release }}/work/titan2-gpu/{{ item }}"
+        mode: '0644'
+      loop:
+        - gpu-sched.ko
+        - drm_exec.ko
+        - drm_gpuvm.ko
+        - titan2-gpueb.ko
+        - titan2-panthor.ko
+    - name: Reload GPU modules live and verify runtime idle power-off
+      when: native_gpu_reload | bool
+      ansible.builtin.raw: |
+        set -eu
+        TITAN2_STOP_ONLY=1 /usr/local/libexec/titan2-native/start-lomiri
+        for _ in $(seq 1 20); do
+          used=$(awk '$1=="titan2_panthor"{print $3}' /proc/modules)
+          [ -z "$used" ] || [ "$used" = "0" ] && break
+          sleep 0.25
+        done
+        if grep -q '^titan2_panthor ' /proc/modules; then
+          rmmod titan2_panthor
+        fi
+        if grep -q '^titan2_gpueb ' /proc/modules; then
+          rmmod titan2_gpueb
+        fi
+        /usr/local/libexec/titan2-native/gpu-up
+        sleep 1
+        echo "IDLE_BEFORE_LOMIRI: gpu_on=$(cat /sys/module/titan2_gpueb/parameters/gpu_on) off=$(cat /sys/module/titan2_gpueb/parameters/power_off_count) on=$(cat /sys/module/titan2_gpueb/parameters/power_on_count)"
+        rm -f /run/systemd/transient/titan2-lomiri-session.service
+        systemctl daemon-reload
+        systemctl reset-failed titan2-lomiri-session.service 2>/dev/null || true
+        /usr/local/libexec/titan2-native/start-lomiri
+        sleep 8
+        echo "AFTER_LOMIRI: active=$(systemctl is-active titan2-lomiri-session.service) gpu_on=$(cat /sys/module/titan2_gpueb/parameters/gpu_on) off=$(cat /sys/module/titan2_gpueb/parameters/power_off_count) on=$(cat /sys/module/titan2_gpueb/parameters/power_on_count)"
+        dmesg | grep -E "titan2_gpueb|titan2-gpueb|panthor" | tail -n 20
+      register: native_gpu_status
+      changed_when: true
+    - name: Show GPU reload status
+      when: native_gpu_reload | bool
+      ansible.builtin.debug:
+        msg: "{{ native_gpu_status.stdout_lines }}"

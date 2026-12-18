@@ -1,0 +1,225 @@
+#!/usr/bin/env python3
+"""Carries Bluetooth between the vendor driver's /dev/stpbt and a virtual controller on /dev/vhci, so that BlueZ sees hci0.
+Opening /dev/stpbt powers the radio on and closing it powers it off, so the radio is on while this runs. Stock's build
+makes no HCI device, and this stays on the path stock exercises. On a read error or a Hardware Error event it exits, for
+whatever started it to decide.
+    titan2-bt-bridge [--bdaddr-from NVDATA_ROOT]          run the bridge
+    titan2-bt-bridge [--bdaddr-from NVDATA_ROOT] --test   no BlueZ: HCI Reset and Read Local Version, report, power off
+With --bdaddr-from it first gives the controller the address of the NVRAM record, as stock's code does, read only from a
+read-only mount. It prints no packet and no address."""
+import os
+import select
+import sys
+
+STPBT = '/dev/stpbt'
+VHCI = '/dev/vhci'
+VHCI_CREATE_PRIMARY = b'\xff\x00'
+MAX_FRAME = 4096
+HW_ERROR = 0x10
+EVENT, ACL, SCO, ISO = 0x04, 0x02, 0x03, 0x05
+RESET = bytes.fromhex('01030c00')
+READ_VERSION = bytes.fromhex('01011000')
+TEST_TIMEOUT_MS = 5000
+RECORD = 'APCFG/APRDEB/BT_Addr'
+# MediaTek's vendor command 0xFC1A takes the address in HCI order, the reverse of the record's (btmtk_buffer_mode_set_addr).
+SET_ADDRESS = bytes.fromhex('011afc06')
+READ_ADDRESS = bytes.fromhex('01091000')
+LMP_SYNC_TRAIN = 0x04
+
+
+class BridgeError(Exception):
+    pass
+
+
+def frame_length(buf):
+    """The whole length of the frame at the start of buf, or None while its header is incomplete."""
+    kind = buf[0]
+    if kind == EVENT:
+        return 3 + buf[2] if len(buf) >= 3 else None
+    if kind == SCO:
+        return 4 + buf[3] if len(buf) >= 4 else None
+    if kind == ACL:
+        return 5 + (buf[3] | buf[4] << 8) if len(buf) >= 5 else None
+    if kind == ISO:
+        return 5 + ((buf[3] | buf[4] << 8) & 0x3fff) if len(buf) >= 5 else None
+    raise BridgeError('lost the frame boundary: type %02x' % kind)
+
+
+def split_frames(buf):
+    """/dev/stpbt is a byte stream with no boundaries, and VHCI wants one frame per write."""
+    frames = []
+    while buf:
+        length = frame_length(buf)
+        if length is None or len(buf) < length:
+            break
+        frames.append(bytes(buf[:length]))
+        del buf[:length]
+    return frames
+
+
+def is_hw_error(frame):
+    return frame[0] == EVENT and frame[1] == HW_ERROR
+
+
+def create_controller(vhci):
+    os.write(vhci, VHCI_CREATE_PRIMARY)
+    reply = os.read(vhci, 4)
+    if len(reply) != 4 or reply[:2] != VHCI_CREATE_PRIMARY:
+        raise BridgeError('unexpected reply from /dev/vhci, %d bytes' % len(reply))
+    return reply[2] | reply[3] << 8
+
+
+def mend(frame):
+    """The controller lists Synchronization Train on extended feature page 2 but answers Read Synchronization Train
+    Parameters (0x0c77) with Unknown HCI Command, and that failure stops Linux bringing hci0 up (2026-11-07). The kernel
+    sends 0x0c77 only for that bit, so the bit is cleared in the answer to Read Local Extended Features for page 2."""
+    if (len(frame) >= 17 and frame[0] == EVENT and frame[1] == 0x0e and frame[4:6] == b'\x04\x10' and frame[6] == 0
+            and frame[7] == 2 and frame[9] & LMP_SYNC_TRAIN):
+        frame = bytearray(frame)
+        frame[9] &= ~LMP_SYNC_TRAIN & 0xff
+        return bytes(frame)
+    return frame
+
+
+def write_all(fd, data):
+    """Writes all bytes of data to a stream fd, handling short writes."""
+    view = memoryview(data)
+    written = 0
+    while written < len(view):
+        n = os.write(fd, view[written:])
+        if n <= 0:
+            raise BridgeError('short write to stpbt')
+        written += n
+
+
+def pump(stp, vhci, stream=None):
+    """Runs until an error. Frames from VHCI go across as they are, each read being one frame with its type first."""
+    poller = select.poll()
+    poller.register(stp, select.POLLIN)
+    poller.register(vhci, select.POLLIN)
+    stream = bytearray() if stream is None else stream
+    while True:
+        for fd, what in poller.poll():
+            if not what & select.POLLIN:
+                raise BridgeError('%s went away' % ('stpbt' if fd == stp else 'vhci'))
+            data = os.read(fd, MAX_FRAME)
+            if not data:
+                raise BridgeError('%s closed' % ('stpbt' if fd == stp else 'vhci'))
+            if fd == vhci:
+                write_all(stp, data)
+                continue
+            stream += data
+            for frame in split_frames(stream):
+                if is_hw_error(frame):
+                    raise BridgeError('the controller reported a hardware error')
+                os.write(vhci, mend(frame))
+
+
+def wait_complete(stp, opcode, stream):
+    """The Command Complete event for opcode, dropping anything before it. What follows stays in stream."""
+    poller = select.poll()
+    poller.register(stp, select.POLLIN)
+    while True:
+        length = frame_length(stream) if stream else None
+        if length is None or len(stream) < length:
+            if not poller.poll(TEST_TIMEOUT_MS):
+                raise BridgeError('no answer to %04x in %d ms' % (opcode, TEST_TIMEOUT_MS))
+            data = os.read(stp, MAX_FRAME)
+            if not data:
+                raise BridgeError('stpbt closed')
+            stream += data
+            continue
+        frame = bytes(stream[:length])
+        del stream[:length]
+        if is_hw_error(frame):
+            raise BridgeError('the controller reported a hardware error')
+        if frame[:2] == b'\x04\x0e' and length >= 7 and frame[4] | frame[5] << 8 == opcode:
+            return frame
+
+
+def read_address(root):
+    """The record's first six bytes, from a read-only mount only, as nvdata holds calibration that cannot be recovered.
+    None when the record holds no address."""
+    if not os.statvfs(root).f_flag & os.ST_RDONLY:
+        raise BridgeError('the NVRAM source is not mounted read-only')
+    fd = os.open(os.path.join(root, RECORD), os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
+    try:
+        data = os.read(fd, 6)
+    finally:
+        os.close(fd)
+    if len(data) != 6 or data in (bytes(6), b'\xff' * 6):
+        return None
+    return data
+
+
+def set_address(stp, address, stream):
+    """Gives the controller the address, then checks that it survives the HCI Reset BlueZ sends. Returns words for the
+    log and never the address."""
+    write_all(stp, SET_ADDRESS + address[::-1])
+    event = wait_complete(stp, 0xfc1a, stream)
+    if event[6]:
+        return 'refused by the controller, status %02x' % event[6]
+    write_all(stp, RESET)
+    wait_complete(stp, 0x0c03, stream)
+    write_all(stp, READ_ADDRESS)
+    event = wait_complete(stp, 0x1009, stream)
+    if event[6] or len(event) < 13:
+        return 'set, but Read BD_ADDR failed'
+    return 'set and kept across a reset' if bytes(event[7:13]) == address[::-1] else 'set, but lost by a reset'
+
+
+def give_address(stp, root):
+    """Resets the controller and gives it the record's address. What arrived after the last answer stays in the result."""
+    address = read_address(root)
+    stream = bytearray()
+    write_all(stp, RESET)
+    wait_complete(stp, 0x0c03, stream)
+    print('address: %s' % (set_address(stp, address, stream) if address else 'none in the record'), flush=True)
+    return stream
+
+
+def test(stp):
+    stream = bytearray()
+    write_all(stp, RESET)
+    event = wait_complete(stp, 0x0c03, stream)
+    print('HCI Reset: status %02x' % event[6])
+    write_all(stp, READ_VERSION)
+    event = wait_complete(stp, 0x1001, stream)
+    if len(event) < 15:
+        raise BridgeError('short version event')
+    print('Read Local Version: status %02x, HCI %d, LMP %d, manufacturer %d' %
+          (event[6], event[7], event[10], event[11] | event[12] << 8))
+    return 0 if event[6] == 0 else 1
+
+
+def main(argv):
+    root = None
+    if argv[:1] == ['--bdaddr-from'] and len(argv) >= 2:
+        root, argv = argv[1], argv[2:]
+    if argv not in ([], ['--test']):
+        print(__doc__, file=sys.stderr)
+        return 2
+    stp = vhci = None
+    try:
+        stp = os.open(STPBT, os.O_RDWR | os.O_NOCTTY | os.O_CLOEXEC)
+        stream = give_address(stp, root) if root is not None else None
+        if argv == ['--test']:
+            return test(stp)
+        vhci = os.open(VHCI, os.O_RDWR | os.O_CLOEXEC)
+        print('hci%d' % create_controller(vhci), flush=True)
+        pump(stp, vhci, stream)
+    except (OSError, BridgeError) as e:
+        print('titan2-bt-bridge: %s' % e, file=sys.stderr)
+        return 1
+    finally:
+        for fd in (vhci, stp):
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))

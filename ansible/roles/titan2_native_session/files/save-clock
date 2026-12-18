@@ -1,0 +1,4 @@
+#!/bin/bash
+# Keep the time for the next boot, as there is no working RTC yet.
+mkdir -p /var/lib/titan2-native
+date +%s > /var/lib/titan2-native/clock.new && mv /var/lib/titan2-native/clock.new /var/lib/titan2-native/clock

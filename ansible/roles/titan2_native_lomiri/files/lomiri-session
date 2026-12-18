@@ -1,0 +1,57 @@
+#!/bin/sh
+# Runs inside the user's login session. The units of an earlier headless test stay on disk;
+# these runtime drop-ins point them at the real screen for this session only.
+units=$XDG_RUNTIME_DIR/systemd/user
+mkdir -p "$units/titan2-lomiri-r81-weston.service.d" "$units/lomiri.service.d"
+# start-lomiri chooses. On the CPU, render at 720x720 and let Weston scale up: a quarter of the pixels.
+# The repaint window is how long before the expected flip Weston stops taking a new frame. The CPU
+# needs nearly the whole period to draw. Lomiri commits about 1.5 ms after a flip, and a window that
+# leaves less than that skips every other frame. The GPU composes in under a millisecond.
+if [ "$TITAN2_RENDER" = gpu ]; then
+	renderer=gl scale=1 grid_unit=24 repaint_window=7
+	half_size=
+else
+	renderer=pixman scale=2 grid_unit=12 repaint_window=15
+	half_size='Environment="LOMIRI_BINARY=/usr/bin/env LD_PRELOAD=%h/.local/share/titan2-shell/titan2-half-size.so /usr/bin/lomiri"'
+fi
+cat > "$XDG_RUNTIME_DIR/weston.ini" <<C
+[core]
+idle-time=0
+require-input=false
+repaint-window=$repaint_window
+
+[output]
+name=DSI-1
+mode=preferred
+scale=$scale
+C
+weston=/usr/bin/weston
+if [ "${TITAN2_WESTON_TRACE:-0}" = 1 ]; then
+	weston='/usr/bin/strace -ff -tt -yy -e trace=ioctl,mmap,mmap2,munmap -o %h/.local/state/titan2-lomiri-r81/weston-strace /usr/bin/weston'
+fi
+cat > "$units/titan2-lomiri-r81-weston.service.d/drm.conf" <<C
+[Service]
+CPUAffinity=4-7
+Environment=LIBSEAT_BACKEND=noop
+ExecStart=
+ExecStart=$weston --backend=drm-backend.so --renderer=$renderer --shell=kiosk-shell.so --config=%t/weston.ini --idle-time=0 --continue-without-input --drm-device=card0 --debug --socket=%t/titan2-lomiri-r81-host --log=%h/.local/state/titan2-lomiri-r81/weston-drm.log
+C
+# Lomiri and its apps take the grid unit from the environment, and dm-lomiri-session imports this
+# one into the user manager. /usr/bin/lomiri-session reads the same number through device-info.
+devices=$XDG_RUNTIME_DIR/titan2-deviceinfo/devices
+mkdir -p "$devices"
+sed "s/^\( *GridUnit:\).*/\1 $grid_unit/" "$HOME/.local/share/titan2-deviceinfo/devices/Titan_2.yaml" > "$devices/Titan_2.yaml"
+cat > "$units/lomiri.service.d/titan2.conf" <<C
+[Service]
+CPUAffinity=4-7
+Environment=DEVICEINFO_DEVICE_PATH=$devices
+Environment=DEVICEINFO_DEVICE_NAME=Titan_2
+Environment=MIR_SERVER_KEYMAP=titan2
+$half_size
+ExecStart=
+ExecStart=/usr/bin/lomiri-session --qmlfile=%h/.local/share/titan2-shell/TitanShell.qml
+C
+export GRID_UNIT_PX="$grid_unit" QT_WAYLAND_FORCE_DPI="$((12 * grid_unit))"
+systemctl --user daemon-reload
+systemctl --user start dbus.socket
+exec /usr/bin/dm-lomiri-session

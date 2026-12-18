@@ -1,0 +1,1570 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""Starts the Titan 2's modem on native Linux and serves what it asks of the AP: the job of Android's
+ccci_mdinit, ccci_fsd and ccci_rpcd.
+
+The modem's NVRAM stays where Android left it. Its partitions are mounted read-only with no journal
+replay, and everything the modem writes goes to a private overlay. The log holds operations, path
+classes, sizes and results. It never holds file contents, and no switch makes it do so.
+
+Protocol sources: the vendor kernel's eccci driver for frames, channels and ioctls; the public notes of
+itsvic-dev/ccci-fsd and MT6895-Mainline/mtk-ccci-userspace for reply shapes. See README.md for provenance."""
+import ctypes
+import errno
+import fcntl
+import fnmatch
+import mmap
+import os
+import select
+import shutil
+import signal
+import stat
+import struct
+import subprocess
+import sys
+import threading
+import time
+import urllib.parse
+
+CCCI_FS_RX, CCCI_FS_TX = 14, 15
+CCCI_RPC_RX, CCCI_RPC_TX = 32, 33
+FRAGMENT = 0x80000000
+CCCI_MTU = 3456
+PACKET_LIMIT = CCCI_MTU + 16 + 4
+READ_LIMIT = 0x4000
+
+IOC_GET_MD_STATE = 0x80044301
+IOC_SET_BOOT_DATA = 0x4040432f
+IOC_DO_START_MD = (0x43 << 8) | 13
+IOC_DO_STOP_MD = (0x43 << 8) | 12
+MD_MSG_RESET_REQUEST = 0xfaf50005
+MD_MSG_EXCEPTION = 0xfaf50006
+IOC_GET_CCB_CONFIG_LENGTH = 0x8004433f
+IOC_GET_CCB_CONFIG = 0xc0184340
+IOC_CCB_CTRL_INFO = 0xc0104347
+CCB_GUARD = 0xeeff0011
+BOOT_DUMP_FLAG, BOOT_DUMP_INVALID = 2, 0xffffffff
+
+FS_PARAM_ERROR = -2
+FS_TOO_MANY_FILES = -5
+FS_NO_MORE_FILES = -6
+FS_FILE_NOT_FOUND = -9
+FS_INVALID_HANDLE = -10
+FS_UNSUPPORTED = -12
+FS_ACCESS_DENIED = -16
+FS_GENERAL_FAILURE = -18
+FS_PATH_NOT_FOUND = -19
+FS_READ_ONLY = -45
+
+OPEN_READ_ONLY = 0x100
+OPEN_CREATE = 0x10000
+OPEN_CREATE_ALWAYS = 0x20000
+OPEN_COMMITTED = 0x1000000
+ATTR_READ_ONLY = 0x01
+ATTR_DIR = 0x10
+HANDLES = 128
+PARTIAL = '.part'
+CLUSTER = 4096
+
+STATE_DIR = '/var/lib/titan2-modem'
+OVERLAY = STATE_DIR + '/overlay'
+RO_ROOT = '/run/titan2-modem/ro'
+PARTITIONS = ('nvdata', 'nvcfg', 'protect1', 'protect2')
+PROPERTIES = '/etc/titan2-modem/properties.conf'
+MOUNTED_HERE = []
+VENDOR_MD = STATE_DIR + '/vendor-etc-md'
+START_PENDING = STATE_DIR + '/start-pending'
+STATE_READY = 'md1:4'
+SETTLE_SECONDS = 20
+RADIO_DONE = '/run/titan2-modem/radio-done'
+AT_LOCK = '/run/titan2-modem/at.lock'
+LK_REPORT = '/proc/device-tree/soc/mddriver@d180000/ccci,modem_info_v2'
+LK_TAG_BASE = 0xbfdf0000
+LK_TAG_REGION = 0x10000
+IMAGE_MAGIC = 0x58881688
+BUILD_SEARCH_BYTES = 8 << 20
+RF_SHARED_SIZE = 0x10000
+
+
+def drive_roots(ro_root, slot='a', vendor_md=VENDOR_MD):
+    """Where each drive's files are read from; None means overlay only. The letters and folders are those of
+    stock's file service: U and Q were under /data on Android, and W holds a DSP image LK already loaded."""
+    return {
+        'Z': ro_root + '/nvdata/md',
+        'X': ro_root + '/protect1/md',
+        'Y': ro_root + '/protect2/md',
+        'V': ro_root + '/nvdata/md_cmn',
+        'U': None,
+        'T': ro_root + '/mcf_ota_' + slot,
+        'S': ro_root + '/nvcfg',
+        'R': vendor_md,
+        'Q': None,
+    }
+
+
+VERBOSE = False
+
+
+def log(text):
+    try:
+        print('%.3f %s' % (time.monotonic(), text), flush=True)
+    except OSError:
+        pass
+
+
+def log_op(text):
+    if VERBOSE:
+        log(text)
+
+
+def errno_to_fs(e):
+    """Stock mapping: everything but these two is a general failure."""
+    return {errno.ENOENT: FS_FILE_NOT_FOUND, errno.EACCES: FS_ACCESS_DENIED,
+            errno.EMFILE: FS_TOO_MANY_FILES}.get(e.errno, FS_GENERAL_FAILURE)
+
+
+def u32(blocks, index, default=0):
+    if index < len(blocks) and len(blocks[index]) >= 4:
+        return struct.unpack_from('<I', blocks[index])[0]
+    return default
+
+
+def i32(blocks, index, default=0):
+    if index < len(blocks) and len(blocks[index]) >= 4:
+        return struct.unpack_from('<i', blocks[index])[0]
+    return default
+
+
+def pi(value):
+    return struct.pack('<i', value)
+
+
+def pu(value):
+    return struct.pack('<I', value & 0xffffffff)
+
+
+def wide_to_path(raw):
+    """UTF-16LE from the modem to text with forward slashes. Stock keeps only the low byte."""
+    out = []
+    for i in range(0, len(raw) - 1, 2):
+        if raw[i] == 0 and raw[i + 1] == 0:
+            break
+        out.append(chr(raw[i]))
+    return ''.join(out).replace('\\', '/')
+
+
+def path_class(drive, rel):
+    """What the log may say about a path. Names under NVD_IMEI are kept out entirely."""
+    if 'IMEI' in rel.upper():
+        return drive + ':/<identity>'
+    return drive + ':/' + rel
+
+
+class Store:
+    """The modem's view of its drives: overlay first, then the read-only partitions. It writes nowhere
+    but the overlay, so nothing here can change a real partition even if a mount were wrong."""
+
+    def __init__(self, roots, overlay):
+        self.roots = roots
+        self.overlay = overlay
+        self.wh_root = os.path.join(overlay, '.wh')
+        self.expected = {d: bool(r) and os.path.isdir(r) for d, r in roots.items()}
+        for drive, root in roots.items():
+            if root is None or not os.path.isdir(root):
+                os.makedirs(self.up(drive, ''), mode=0o700, exist_ok=True)
+        for folder, _, names in os.walk(overlay):
+            for name in names:
+                if name.endswith(PARTIAL):
+                    try:
+                        os.unlink(os.path.join(folder, name))
+                    except OSError as e:
+                        log('a leftover copy stays: %s' % e.strerror)
+
+    def parse(self, raw):
+        """Returns (drive, rel, None) or (None, None, error)."""
+        text = wide_to_path(raw)
+        if len(text) < 2 or text[1] != ':' or text[0] not in self.roots:
+            return None, None, FS_PATH_NOT_FOUND
+        parts = [p for p in text[2:].split('/') if p and p != '.']
+        if '..' in parts:
+            return None, None, FS_ACCESS_DENIED
+        return text[0], '/'.join(parts), None
+
+    def up(self, drive, rel):
+        return os.path.join(self.overlay, 'drive-' + drive, rel)
+
+    def low(self, drive, rel):
+        root = self.roots[drive]
+        return os.path.join(root, rel) if root else None
+
+    def _wh(self, drive, rel):
+        return os.path.join(self.wh_root, drive, urllib.parse.quote(rel, safe='') or '%2F')
+
+    def deleted(self, drive, rel):
+        return os.path.lexists(self._wh(drive, rel))
+
+    def mark_deleted(self, drive, rel):
+        path = self._wh(drive, rel)
+        os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+        os.close(os.open(path, os.O_WRONLY | os.O_CREAT, 0o600))
+
+    def clear_deleted(self, drive, rel):
+        try:
+            os.unlink(self._wh(drive, rel))
+        except FileNotFoundError:
+            pass
+
+    def find(self, drive, rel):
+        """The real path of a visible file or directory, or None."""
+        up = self.up(drive, rel)
+        if os.path.lexists(up):
+            return up
+        if self.deleted(drive, rel):
+            return None
+        if self.expected[drive] and not os.path.isdir(self.roots[drive]):
+            raise OSError(errno.EIO, 'a partition went away')
+        low = self.low(drive, rel)
+        if low and os.path.lexists(low):
+            return low
+        return None
+
+    def parent_is_dir(self, drive, rel):
+        parent = os.path.dirname(rel)
+        if parent == '':
+            return True
+        path = self.find(drive, parent)
+        return bool(path) and os.path.isdir(path)
+
+    def make_up_parents(self, drive, rel):
+        """Directories in the overlay down to rel's parent, clearing any delete marks on the way."""
+        parts = rel.split('/')[:-1]
+        for i in range(1, len(parts) + 1):
+            self.clear_deleted(drive, '/'.join(parts[:i]))
+        os.makedirs(os.path.dirname(self.up(drive, rel)), mode=0o700, exist_ok=True)
+
+    def copy_durably(self, source, target):
+        """A whole copy under a temporary name, on disk before it takes the real name: after a crash the
+        overlay holds the old state or the new one, never an empty file that hides the partition's."""
+        tmp = target + PARTIAL
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, 'wb') as out, open(source, 'rb') as src:
+            shutil.copyfileobj(src, out)
+            out.flush()
+            os.fsync(out.fileno())
+        os.rename(tmp, target)
+        self.sync_folder(os.path.dirname(target))
+
+    @staticmethod
+    def sync_folder(path):
+        fd = os.open(path, os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+    def copy_up(self, drive, rel):
+        """The overlay's copy of a file, made from the partition the first time it is written."""
+        up = self.up(drive, rel)
+        if not os.path.lexists(up):
+            self.make_up_parents(drive, rel)
+            low = self.low(drive, rel)
+            if low and not self.deleted(drive, rel) and os.path.isfile(low):
+                self.copy_durably(low, up)
+        self.clear_deleted(drive, rel)
+        return up
+
+    def listdir(self, drive, rel):
+        names = set()
+        for path in (self.up(drive, rel), self.low(drive, rel)):
+            if path and os.path.isdir(path):
+                names.update(os.listdir(path))
+        child = lambda n: (rel + '/' + n) if rel else n
+        kept = [n for n in names if not n.endswith(PARTIAL) and self.find(drive, child(n))]
+        return sorted(kept)
+
+
+def attributes(path):
+    mode = os.stat(path).st_mode
+    value = ATTR_READ_ONLY if (mode & 0o444) and not (mode & 0o333) else 0
+    if stat.S_ISDIR(mode):
+        value |= ATTR_DIR
+    return value
+
+
+def dos_time(when):
+    """The stock layout, including its habit of writing the day into the month field."""
+    t = time.gmtime(when)
+    return ((t.tm_sec & 31) | (t.tm_min << 5) | (t.tm_hour << 11) | (t.tm_mday << 16) |
+            ((t.tm_mday & 15) << 21) | (max(t.tm_year - 1980, 0) << 25)) & 0xffffffff
+
+
+def dir_entry(path, name, capacity):
+    st = os.stat(path)
+    entry = bytearray(52)
+    entry[11] = attributes(path)
+    entry[12] = 1 if len(name) < capacity else 0
+    struct.pack_into('<I', entry, 14, dos_time(st.st_atime))
+    struct.pack_into('<I', entry, 22, dos_time(st.st_mtime))
+    struct.pack_into('<I', entry, 28, st.st_size & 0xffffffff)
+    return bytes(entry)
+
+
+def name_block(name, capacity):
+    return name[:max(capacity - 1, 0)].encode('utf-16-le', 'replace') + b'\0\0'
+
+
+class FileService:
+    """The operations of the modem's file service. Each returns the reply's blocks and a log text."""
+
+    def __init__(self, store):
+        self.store = store
+        self.handles = {}
+        self.counts = {}
+
+    def _free(self):
+        for handle in range(1, HANDLES + 1):
+            if handle not in self.handles:
+                return handle
+        return None
+
+    def _open(self, raw, flags):
+        drive, rel, error = self.store.parse(raw)
+        if error:
+            return error, 'path refused on %s' % wide_to_path(raw)[:2]
+        name = path_class(drive, rel)
+        handle = self._free()
+        if handle is None:
+            return FS_TOO_MANY_FILES, name
+        try:
+            path = self.store.find(drive, rel)
+            if flags & (OPEN_CREATE | OPEN_CREATE_ALWAYS) and (not path or flags & OPEN_CREATE_ALWAYS):
+                if not self.store.parent_is_dir(drive, rel):
+                    return FS_FILE_NOT_FOUND, name + ' no parent'
+                path = self.store.copy_up(drive, rel)
+                mode = os.O_RDWR | os.O_CREAT | (os.O_TRUNC if flags & OPEN_CREATE_ALWAYS else 0)
+                fd = os.open(path, mode, 0o600)
+                in_overlay = True
+            elif not path:
+                return FS_FILE_NOT_FOUND, name
+            elif os.path.isdir(path) and not flags & OPEN_READ_ONLY:
+                return FS_GENERAL_FAILURE, name + ' is a directory'
+            else:
+                in_overlay = path == self.store.up(drive, rel)
+                fd = os.open(path, os.O_RDWR if in_overlay and not os.path.isdir(path) else os.O_RDONLY)
+        except OSError as e:
+            return errno_to_fs(e), name + ' ' + e.strerror
+        self.handles[handle] = {'kind': 'file', 'fd': fd, 'drive': drive, 'rel': rel, 'flags': flags,
+                                'in_overlay': in_overlay, 'read_only': bool(flags & OPEN_READ_ONLY) and
+                                not flags & (OPEN_CREATE | OPEN_CREATE_ALWAYS)}
+        return handle, name
+
+    def _file(self, handle):
+        entry = self.handles.get(handle)
+        return entry if entry and entry['kind'] == 'file' else None
+
+    def _promote(self, entry):
+        """First write through this handle: move it, and others on the same file, to the overlay copy."""
+        up = self.store.copy_up(entry['drive'], entry['rel'])
+        for other in self.handles.values():
+            if other['kind'] == 'file' and not other['in_overlay'] and \
+                    (other['drive'], other['rel']) == (entry['drive'], entry['rel']):
+                position = os.lseek(other['fd'], 0, os.SEEK_CUR)
+                fd = os.open(up, os.O_RDWR)
+                os.lseek(fd, position, os.SEEK_SET)
+                os.close(other['fd'])
+                other['fd'], other['in_overlay'] = fd, True
+
+    def op_open(self, b):
+        result, text = self._open(b[0] if b else b'', u32(b, 1))
+        return [pi(result)], '%s flags=%#x -> %d' % (text, u32(b, 1), result)
+
+    def op_open_hint(self, b):
+        result, text = self._open(b[0] if b else b'', u32(b, 1))
+        hint = (b[2] if len(b) > 2 else b'')[:8].ljust(8, b'\0')
+        return [pi(result), hint], '%s flags=%#x -> %d' % (text, u32(b, 1), result)
+
+    def op_seek(self, b):
+        entry = self._file(i32(b, 0))
+        if not entry:
+            return [pi(FS_INVALID_HANDLE)], 'bad handle'
+        whence = u32(b, 2)
+        if whence > 2:
+            return [pi(FS_PARAM_ERROR)], 'bad whence'
+        try:
+            position = os.lseek(entry['fd'], i32(b, 1), whence)
+        except OSError as e:
+            return [pi(errno_to_fs(e))], e.strerror
+        return [pi(position)], 'h=%d -> %d' % (i32(b, 0), position)
+
+    def op_read(self, b):
+        entry = self._file(i32(b, 0))
+        if not entry:
+            return [pi(FS_INVALID_HANDLE), pu(0), b''], 'bad handle'
+        want = min(max(i32(b, 1), 0), READ_LIMIT)
+        try:
+            data = os.read(entry['fd'], want)
+        except OSError as e:
+            return [pi(errno_to_fs(e)), pu(0), b''], e.strerror
+        return [pi(0), pu(len(data)), data], 'h=%d want=%d got=%d' % (i32(b, 0), want, len(data))
+
+    def op_write(self, b):
+        entry = self._file(i32(b, 0))
+        if not entry:
+            return [pi(FS_INVALID_HANDLE), pi(0)], 'bad handle'
+        if entry['read_only']:
+            return [pi(FS_GENERAL_FAILURE), pi(0)], 'read-only handle'
+        data = b[1] if len(b) > 1 else b''
+        length = i32(b, 2, len(data))
+        if 0 <= length < len(data):
+            data = data[:length]
+        try:
+            if not entry['in_overlay']:
+                self._promote(entry)
+            written = os.write(entry['fd'], data)
+        except OSError as e:
+            return [pi(errno_to_fs(e)), pi(0)], e.strerror
+        return [pi(0), pi(written)], 'h=%d len=%d' % (i32(b, 0), written)
+
+    def _close(self, handle):
+        entry = self.handles.pop(handle, None)
+        if entry is None:
+            return FS_INVALID_HANDLE
+        if entry['kind'] == 'file':
+            try:
+                if entry['in_overlay'] and entry['flags'] & (OPEN_COMMITTED | OPEN_CREATE | OPEN_CREATE_ALWAYS):
+                    os.fsync(entry['fd'])
+            except OSError as e:
+                log('fs fsync failed: %s' % e.strerror)
+            os.close(entry['fd'])
+        return 0
+
+    def op_close(self, b):
+        result = self._close(i32(b, 0))
+        return [pi(result)], 'h=%d -> %d' % (i32(b, 0), result)
+
+    def op_close_all(self, b):
+        for handle in list(self.handles):
+            self._close(handle)
+        return [pi(0)], ''
+
+    def op_size(self, b):
+        entry = self._file(i32(b, 0))
+        if not entry:
+            return [pi(FS_INVALID_HANDLE), pu(0)], 'bad handle'
+        size = os.fstat(entry['fd']).st_size
+        return [pi(0), pu(size)], 'h=%d size=%d' % (i32(b, 0), size)
+
+    def _path_op(self, b, work):
+        drive, rel, error = self.store.parse(b[0] if b else b'')
+        if error:
+            return [pi(error)], 'path refused -> %d' % error
+        try:
+            result = work(drive, rel)
+        except OSError as e:
+            result = errno_to_fs(e)
+        return [pi(result)], '%s -> %d' % (path_class(drive, rel), result)
+
+    def op_mkdir(self, b):
+        def work(drive, rel):
+            if self.store.find(drive, rel):
+                return FS_GENERAL_FAILURE      # EEXIST maps to a general failure on stock
+            if not self.store.parent_is_dir(drive, rel):
+                return FS_FILE_NOT_FOUND
+            self.store.make_up_parents(drive, rel)
+            os.mkdir(self.store.up(drive, rel), 0o700)
+            self.store.clear_deleted(drive, rel)
+            return 0
+        return self._path_op(b, work)
+
+    def _remove(self, drive, rel):
+        up = self.store.up(drive, rel)
+        if os.path.isdir(up):
+            shutil.rmtree(up)
+        elif os.path.lexists(up):
+            os.unlink(up)
+        low = self.store.low(drive, rel)
+        if low and os.path.lexists(low):
+            self.store.mark_deleted(drive, rel)
+
+    def op_rmdir(self, b):
+        def work(drive, rel):
+            path = self.store.find(drive, rel)
+            if not path:
+                return FS_FILE_NOT_FOUND
+            if not os.path.isdir(path) or self.store.listdir(drive, rel):
+                return FS_GENERAL_FAILURE
+            self._remove(drive, rel)
+            return 0
+        return self._path_op(b, work)
+
+    def op_delete(self, b):
+        def work(drive, rel):
+            path = self.store.find(drive, rel)
+            if not path:
+                return FS_FILE_NOT_FOUND
+            if os.path.isdir(path):
+                return FS_GENERAL_FAILURE
+            self._remove(drive, rel)
+            return 0
+        return self._path_op(b, work)
+
+    def _walk(self, drive, rel):
+        for name in self.store.listdir(drive, rel):
+            child = (rel + '/' + name) if rel else name
+            path = self.store.find(drive, child)
+            is_dir = os.path.isdir(path)
+            yield child, path, is_dir
+            if is_dir:
+                yield from self._walk(drive, child)
+
+    def _delete_tree(self, drive, rel, flags):
+        """What rmdir and unlink would do on a real disk: a folder that still holds something stays."""
+        removed = 0
+        for name in self.store.listdir(drive, rel):
+            child = (rel + '/' + name) if rel else name
+            if os.path.isdir(self.store.find(drive, child)):
+                if flags & 0x10:
+                    below = self._delete_tree(drive, child, flags)
+                    if below < 0:
+                        return below
+                    removed += below
+                if flags & 0x08:
+                    if self.store.listdir(drive, child):
+                        return FS_GENERAL_FAILURE
+                    self._remove(drive, child)
+                    removed += 1
+            elif flags & 0x04:
+                self._remove(drive, child)
+                removed += 1
+        return removed
+
+    def op_xdelete(self, b):
+        flags = u32(b, 1)
+
+        def work(drive, rel):
+            if flags == 0 or flags & ~0x1c:
+                return FS_PARAM_ERROR
+            path = self.store.find(drive, rel)
+            if not path:
+                return FS_FILE_NOT_FOUND
+            if not os.path.isdir(path):
+                return FS_PARAM_ERROR
+            removed = self._delete_tree(drive, rel, flags)
+            if removed < 0:
+                return removed
+            if flags & 0x18 == 0x18:
+                if self.store.listdir(drive, rel):
+                    return FS_GENERAL_FAILURE
+                self._remove(drive, rel)
+                removed += 1
+            return removed
+        return self._path_op(b, work)
+
+    def _copy_file(self, source, drive, rel):
+        self.store.make_up_parents(drive, rel)
+        self.store.copy_durably(source, self.store.up(drive, rel))
+        self.store.clear_deleted(drive, rel)
+
+    def _rename_path(self, drive, source, target):
+        path = self.store.find(drive, source)
+        if os.path.isdir(path):
+            self.store.make_up_parents(drive, target)
+            os.makedirs(self.store.up(drive, target), mode=0o700, exist_ok=True)
+            self.store.clear_deleted(drive, target)
+            for name in self.store.listdir(drive, source):
+                self._rename_path(drive, source + '/' + name, target + '/' + name)
+        elif path == self.store.up(drive, source):
+            self.store.make_up_parents(drive, target)
+            os.rename(path, self.store.up(drive, target))
+            self.store.sync_folder(os.path.dirname(self.store.up(drive, target)))
+            self.store.clear_deleted(drive, target)
+        else:
+            self._copy_file(path, drive, target)
+        self._remove(drive, source)
+        for entry in self.handles.values():
+            if entry['kind'] == 'file' and (entry['drive'], entry['rel']) == (drive, source):
+                entry['rel'] = target
+
+    def op_rename(self, b):
+        src = self.store.parse(b[0] if b else b'')
+        dst = self.store.parse(b[1] if len(b) > 1 else b'')
+        if src[2] or dst[2]:
+            return [pi(src[2] or dst[2])], 'path refused'
+        try:
+            path = self.store.find(src[0], src[1])
+            target = self.store.find(dst[0], dst[1])
+            if src[0] != dst[0]:
+                result = FS_GENERAL_FAILURE    # EXDEV: a rename across two partitions on stock
+            elif not path:
+                result = FS_FILE_NOT_FOUND
+            elif src[1] == dst[1]:
+                result = 0
+            elif target and (os.path.isdir(target) or os.path.isdir(path)):
+                result = FS_GENERAL_FAILURE
+            elif not self.store.parent_is_dir(dst[0], dst[1]):
+                result = FS_FILE_NOT_FOUND
+            else:
+                self._rename_path(src[0], src[1], dst[1])
+                result = 0
+        except OSError as e:
+            result = errno_to_fs(e)
+        return [pi(result)], '%s to %s -> %d' % (path_class(src[0], src[1]), path_class(dst[0], dst[1]), result)
+
+    def op_move(self, b):
+        """Stock's rules: KILL only checks that the source is writable and never removes it, OVERWRITE deletes
+        the target first, and COPY writes the target whether it exists or not."""
+        flags = u32(b, 2)
+        src = self.store.parse(b[0] if b else b'')
+        dst = self.store.parse(b[1] if len(b) > 1 else b'')
+        if src[2] or dst[2]:
+            return [pi(src[2] or dst[2])], 'path refused'
+        text = '%s to %s flags=%#x' % (path_class(src[0], src[1]), path_class(dst[0], dst[1]), flags)
+        if src[:2] == dst[:2] or not flags & 0x3 or flags & 0xfffefffc:
+            return [pi(FS_PARAM_ERROR)], text + ' refused'
+        try:
+            source = self.store.find(src[0], src[1])
+            target = self.store.find(dst[0], dst[1])
+            result = FS_GENERAL_FAILURE
+            if flags & 0x2 and source and attributes(source) & ATTR_READ_ONLY:
+                return [pi(FS_READ_ONLY)], text + ' source is read-only'
+            if flags & 0x10000 and target:
+                if attributes(target) & ATTR_READ_ONLY:
+                    return [pi(FS_READ_ONLY)], text + ' target is read-only'
+                if os.path.isdir(target):
+                    removed = self._delete_tree(dst[0], dst[1], 0x1c)
+                    if removed >= 0:
+                        self._remove(dst[0], dst[1])
+                else:
+                    self._remove(dst[0], dst[1])
+                result = 0
+            if flags & 0x1:
+                if not source or os.path.isdir(source) or not self.store.parent_is_dir(dst[0], dst[1]):
+                    result = FS_FILE_NOT_FOUND
+                else:
+                    self._copy_file(source, dst[0], dst[1])
+                    result = 0
+        except OSError as e:
+            result = errno_to_fs(e)
+        return [pi(result)], '%s -> %d' % (text, result)
+
+    def op_folder_size(self, b):
+        flag = u32(b, 1)
+
+        def work(drive, rel):
+            path = self.store.find(drive, rel)
+            if not path:
+                return FS_FILE_NOT_FOUND
+            if not os.path.isdir(path):
+                return FS_PARAM_ERROR
+            clusters = 0
+            for _, child, is_dir in self._walk(drive, rel):
+                if not is_dir:
+                    size = os.stat(child).st_size
+                    clusters += size // CLUSTER + 1 if size else 0
+            return clusters if flag == 2 else clusters * CLUSTER
+        return self._path_op(b, work)
+
+    def op_count(self, b):
+        flags = u32(b, 1)
+
+        def work(drive, rel):
+            path = self.store.find(drive, rel)
+            if not path:
+                return FS_FILE_NOT_FOUND
+            if not os.path.isdir(path):
+                return FS_PARAM_ERROR
+            count = 0
+            for child, _, is_dir in self._walk(drive, rel):
+                if not flags & 0x10 and '/' in child[len(rel) + 1 if rel else 0:]:
+                    continue
+                if (is_dir and flags & 0x08) or (not is_dir and flags & 0x04):
+                    count += 1
+            return count
+        return self._path_op(b, work)
+
+    def op_disk_info(self, b):
+        info = bytearray(84)
+        path = self.store.roots.get('Z') or self.store.overlay
+        try:
+            st = os.statvfs(path)
+        except OSError:
+            return [pi(-1), bytes(info)], 'statvfs failed'
+        size = st.f_frsize or CLUSTER
+        struct.pack_into('<I', info, 48, 512)
+        struct.pack_into('<I', info, 52, size // 512)
+        struct.pack_into('<I', info, 56, st.f_blocks & 0xffffffff)
+        struct.pack_into('<I', info, 64, 512)          # the constant stock reports as free clusters
+        return [pi(0), bytes(info)], ''
+
+    def op_attributes(self, b):
+        def work(drive, rel):
+            path = self.store.find(drive, rel)
+            return attributes(path) if path else FS_FILE_NOT_FOUND
+        return self._path_op(b, work)
+
+    def op_detail(self, b):
+        drive, rel, error = self.store.parse(b[0] if b else b'')
+        if error:
+            return [pi(error), b'\0' * 24], 'path refused'
+        try:
+            path = self.store.find(drive, rel)
+            if not path:
+                return [pi(FS_FILE_NOT_FOUND), b'\0' * 24], path_class(drive, rel) + ' absent'
+            st = os.stat(path)
+        except OSError as e:
+            return [pi(errno_to_fs(e)), b'\0' * 24], path_class(drive, rel) + ' ' + e.strerror
+        return [pi(0), struct.pack('<QQQ', int(st.st_mtime), int(st.st_atime), int(st.st_ctime))], \
+            path_class(drive, rel)
+
+    def _find_step(self, entry, capacity):
+        store = self.store
+        while entry['names']:
+            name = entry['names'].pop(0)
+            rel = (entry['rel'] + '/' + name) if entry['rel'] else name
+            path = store.find(entry['drive'], rel)
+            if not path:
+                continue
+            value = attributes(path)
+            if (value & entry['attr']) == entry['attr'] and not value & entry['mask']:
+                return dir_entry(path, name, capacity), name_block(name, capacity)
+        return None
+
+    def op_find_first(self, b):
+        drive, rel, error = self.store.parse(b[0] if b else b'')
+        empty = b'\0' * 52
+        if error:
+            return [pi(error), empty, b''], 'path refused'
+        attr = b[1][0] if len(b) > 1 and b[1] else 0
+        mask = b[2][0] if len(b) > 2 and b[2] else 0
+        capacity = u32(b, 3)
+        folder, pattern = os.path.split(rel)
+        text = path_class(drive, rel)
+        if wide_to_path(b[0]).endswith('/'):    # stock takes the part after the last slash: an empty pattern
+            folder, pattern = rel, ''
+        path = self.store.find(drive, folder)
+        if not path or not os.path.isdir(path):
+            return [pi(FS_FILE_NOT_FOUND), empty, b''], text + ' no folder'
+        pattern = pattern.replace('[', '[[]')
+        names = [n for n in self.store.listdir(drive, folder) if fnmatch.fnmatchcase(n, pattern)]
+        entry = {'kind': 'find', 'drive': drive, 'rel': folder, 'names': names, 'attr': attr, 'mask': mask}
+        step = self._find_step(entry, capacity)
+        if step is None:
+            return [pi(FS_NO_MORE_FILES), empty, b''], text + ' no match'
+        handle = self._free()
+        if handle is None:
+            return [pi(FS_TOO_MANY_FILES), empty, b''], text
+        self.handles[handle] = entry
+        return [pi(handle), step[0], step[1]], '%s -> h=%d, %d more' % (text, handle, len(names))
+
+    def op_find_next(self, b):
+        entry = self.handles.get(i32(b, 0))
+        empty = b'\0' * 52
+        if not entry or entry['kind'] != 'find':
+            return [pi(FS_INVALID_HANDLE), empty, b''], 'bad handle'
+        step = self._find_step(entry, u32(b, 1))
+        if step is None:
+            return [pi(FS_NO_MORE_FILES), empty, b''], 'h=%d end' % i32(b, 0)
+        return [pi(0), step[0], step[1]], 'h=%d' % i32(b, 0)
+
+    def op_find_close(self, b):
+        result = self._close(i32(b, 0))
+        return [pi(result)], 'h=%d -> %d' % (i32(b, 0), result)
+
+    def op_get_drive(self, b):
+        kind, serial, mask = u32(b, 0), u32(b, 1), u32(b, 2)
+        good = kind == 4 and 1 <= serial <= 2 and (mask == 1 or not mask & 1) and (mask == 2 or not mask & 2)
+        result = 0x5a if good else FS_PARAM_ERROR
+        return [pi(result)], 'type=%#x -> %d' % (kind, result)
+
+    def op_cluster(self, b):
+        letter = u32(b, 0)
+        return [pi(CLUSTER if 0x51 <= letter <= 0x5a else -4)], chr(letter & 0x7f)
+
+    def _read_steps(self, b, extended):
+        """Open, size, seek, read and close in one request. The first block of the reply says what got done.
+        The extended form can use a file already open, and can leave one open by not asking to close it."""
+        raw = b[0] if b else b''
+        desc = (b[1] if len(b) > 1 else b'') + bytes(48)
+        steps, flags, offset, whence, length, handle = (
+            struct.unpack_from('<I', desc, 0)[0], struct.unpack_from('<I', desc, 12)[0],
+            struct.unpack_from('<i', desc, 20)[0], struct.unpack_from('<I', desc, 24)[0],
+            struct.unpack_from('<I', desc, 32)[0], struct.unpack_from('<i', desc, 40)[0])
+        drive, rel, error = self.store.parse(raw)
+        text = path_class(drive, rel) if not error else 'path refused'
+
+        def answer(done, status, size=0, data=b'', out=-1):
+            blocks = [struct.pack('<Ii', done, status), pu(size), pu(len(data)), data]
+            if extended:
+                blocks.append(pi(out))
+            return blocks, '%s steps=%#x off=%d want=%d got=%d -> %d' % (text, steps, offset, length, len(data), status)
+
+        done = 0
+        if steps & 0x01:
+            handle, _ = self._open(raw, flags)
+            if handle < 0:
+                return answer(0, handle)
+            done = 0x01
+        elif not extended:
+            return answer(0, FS_GENERAL_FAILURE)
+        entry = self._file(handle)
+        if not entry:
+            return answer(done, FS_INVALID_HANDLE)
+        size, data = 0, b''
+        try:
+            if steps & 0x02:
+                size = os.fstat(entry['fd']).st_size
+                done |= 0x02
+            if steps & 0x04:
+                if whence > 2:
+                    self._close(handle)
+                    return answer(done, FS_PARAM_ERROR, size)
+                os.lseek(entry['fd'], offset, whence)
+                done |= 0x04
+            if steps & 0x08:
+                data = os.read(entry['fd'], min(length, READ_LIMIT))
+                done |= 0x08
+        except OSError as e:
+            self._close(handle)
+            return answer(done, errno_to_fs(e), size)
+        if steps & 0x10:
+            self._close(handle)
+            done |= 0x10
+        elif not extended:
+            self._close(handle)
+        return answer(done, 0, size, data, handle)
+
+    def op_cmpt_read(self, b):
+        return self._read_steps(b, False)
+
+    def op_cmpt_read_ex(self, b):
+        return self._read_steps(b, True)
+
+    def op_cmpt_write(self, b):
+        """Open, seek, write and close in one request. A negative handle asks for an open with the given flags."""
+        raw = b[0] if b else b''
+        desc = (b[1] if len(b) > 1 else b'') + bytes(48)
+        steps, flags, offset, whence, length, handle = (
+            struct.unpack_from('<I', desc, 0)[0], struct.unpack_from('<I', desc, 12)[0],
+            struct.unpack_from('<i', desc, 16)[0], struct.unpack_from('<I', desc, 20)[0],
+            struct.unpack_from('<I', desc, 28)[0], struct.unpack_from('<i', desc, 32)[0])
+        data = b[2] if len(b) > 2 else b''
+        if length < len(data):
+            data = data[:length]
+        drive, rel, error = self.store.parse(raw)
+        text = path_class(drive, rel) if not error else 'path refused'
+
+        def answer(done, status, written=0):
+            return [struct.pack('<Ii', done, status), pi(handle), pu(written)], \
+                '%s steps=%#x len=%d -> %d' % (text, steps, written, status)
+
+        done = 0
+        if handle < 0:
+            if not steps & 0x01:
+                return answer(0, FS_PARAM_ERROR)
+            handle, _ = self._open(raw, flags)
+            if handle < 0:
+                return answer(0, handle)
+            done = 0x01
+        entry = self._file(handle)
+        if not entry:
+            return answer(done, FS_INVALID_HANDLE)
+        written = 0
+        try:
+            if steps & 0x04:
+                if whence > 2:
+                    self._close(handle)
+                    return answer(done, FS_PARAM_ERROR)
+                os.lseek(entry['fd'], offset, whence)
+                done |= 0x04
+            if steps & 0x20:
+                if entry['read_only']:
+                    self._close(handle)
+                    return answer(done, FS_GENERAL_FAILURE)
+                if not entry['in_overlay']:
+                    self._promote(entry)
+                written = os.write(entry['fd'], data)
+                done |= 0x20
+            if steps & 0x10:
+                self._close(handle)
+                done |= 0x10
+        except OSError as e:
+            self._close(handle)
+            return answer(done, errno_to_fs(e), written)
+        return answer(done, 0, written)
+
+    def op_restore(self, b):
+        """Stock restores one file from a backup in the nvram partition. Here the partition's own file is the
+        backup: dropping the overlay's copy brings it back. Anything else stays a failure the log can show."""
+        def work(drive, rel):
+            up, low = self.store.up(drive, rel), self.store.low(drive, rel)
+            if low and os.path.isfile(low) and os.path.isfile(up):
+                os.unlink(up)
+                self.store.clear_deleted(drive, rel)
+                return 0
+            return FS_GENERAL_FAILURE
+        return self._path_op(b, work)
+
+    def op_otp_read(self, b):
+        return [pi(FS_UNSUPPORTED), bytes(min(u32(b, 2), READ_LIMIT))], ''
+
+    def op_shutdown(self, b):
+        self.op_close_all(b)
+        return [], ''
+
+    def constant(self, value):
+        return lambda b: ([pi(value)], '')
+
+    def table(self):
+        return {
+            0x1001: ('open', self.op_open), 0x1002: ('seek', self.op_seek), 0x1003: ('read', self.op_read),
+            0x1004: ('write', self.op_write), 0x1005: ('close', self.op_close),
+            0x1006: ('closeall', self.op_close_all), 0x1007: ('mkdir', self.op_mkdir),
+            0x1008: ('rmdir', self.op_rmdir), 0x1009: ('size', self.op_size),
+            0x100a: ('foldersize', self.op_folder_size), 0x100b: ('rename', self.op_rename),
+            0x100c: ('move', self.op_move), 0x100d: ('count', self.op_count),
+            0x100e: ('diskinfo', self.op_disk_info), 0x100f: ('delete', self.op_delete),
+            0x1010: ('attr', self.op_attributes), 0x1011: ('openhint', self.op_open_hint),
+            0x1012: ('findfirst', self.op_find_first), 0x1013: ('findnext', self.op_find_next),
+            0x1014: ('findclose', self.op_find_close), 0x1015: ('lockfat', self.constant(0)),
+            0x1016: ('unlockall', self.constant(1)), 0x1017: ('shutdown', self.op_shutdown),
+            0x1018: ('xdelete', self.op_xdelete), 0x1019: ('cleardiskflag', self.constant(0)),
+            0x101a: ('getdrive', self.op_get_drive), 0x101b: ('clustersize', self.op_cluster),
+            0x101c: ('setdiskflag', self.constant(0)), 0x101d: ('otpwrite', self.constant(FS_UNSUPPORTED)),
+            0x101e: ('otpread', self.op_otp_read),
+            0x101f: ('otpquery', lambda b: ([pi(FS_UNSUPPORTED), pu(0)], '')),
+            0x1020: ('otplock', self.constant(FS_UNSUPPORTED)),
+            0x1021: ('restore', self.op_restore), 0x1022: ('cmptread', self.op_cmpt_read),
+            0x1023: ('binregion', self.constant(FS_PARAM_ERROR)), 0x1024: ('cmptwrite', self.op_cmpt_write),
+            0x1025: ('detail', self.op_detail), 0x1026: ('cmptreadex', self.op_cmpt_read_ex),
+        }
+
+
+def parse_blocks(frame):
+    op, count = struct.unpack_from('<II', frame, 16)
+    offset, blocks = 24, []
+    for _ in range(count):
+        if offset + 4 > len(frame):
+            raise ValueError('truncated block list')
+        length = struct.unpack_from('<I', frame, offset)[0]
+        offset += 4
+        if length > len(frame) - offset:
+            raise ValueError('truncated block')
+        blocks.append(frame[offset:offset + length])
+        offset += (length + 3) & ~3
+    return op, blocks
+
+
+def build_stream(blocks):
+    out = [struct.pack('<I', len(blocks))]
+    for block in blocks:
+        out += [struct.pack('<I', len(block)), block, b'\0' * (-len(block) & 3)]
+    return b''.join(out)
+
+
+def build_packets(request, op, blocks, tx_channel):
+    """A reply on the request's slot, cut at the packet limit. All but the last are marked as fragments."""
+    channel = struct.unpack_from('<I', request, 8)[0]
+    channel = (channel & 0xffff0000) | tx_channel
+    slot = struct.unpack_from('<I', request, 12)[0]
+    op_field = struct.pack('<I', (op | 0xffff0000) & 0xffffffff)
+    stream = build_stream(blocks)
+    pieces = [stream[i:i + CCCI_MTU] for i in range(0, len(stream), CCCI_MTU)] or [b'']
+    packets = []
+    for i, piece in enumerate(pieces):
+        first = FRAGMENT if i < len(pieces) - 1 else 0
+        packets.append(struct.pack('<4I', first, 20 + len(piece), channel, slot) + op_field + piece)
+    return packets
+
+
+class Reassembly:
+    """Long requests arrive in fragments, each with its own header and op; replies take the last header."""
+
+    def __init__(self):
+        self.pending = {}
+
+    def feed(self, packet):
+        first, _, _, slot = struct.unpack_from('<4I', packet)
+        earlier = self.pending.pop(slot, None)
+        if earlier is not None:
+            packet = earlier[:8] + packet[8:12] + earlier[12:] + packet[20:]
+        if first & FRAGMENT:
+            self.pending[slot] = packet
+            return None
+        return packet
+
+
+def write_all(fd, packet):
+    """Non-blocking for this one write: a blocking write to a modem that stopped reading spins in the kernel."""
+    flags = fcntl.fcntl(fd, fcntl.F_GETFL)
+    fcntl.fcntl(fd, fcntl.F_SETFL, flags | os.O_NONBLOCK)
+    try:
+        for _ in range(2000):
+            try:
+                return os.write(fd, packet)
+            except OSError as e:
+                if e.errno not in (errno.EAGAIN, errno.EBUSY):
+                    raise
+                time.sleep(0.005)
+        raise OSError(errno.ETIMEDOUT, 'modem port stayed full')
+    finally:
+        fcntl.fcntl(fd, fcntl.F_SETFL, flags)
+
+
+def answer_request(table, frame):
+    """One request: its op, name, reply blocks and log text. One bad request must not stop the service, so
+    this answers every failure, and its text names only the exception's type."""
+    op = struct.unpack_from('<I', frame, 16)[0]
+    try:
+        op, blocks = parse_blocks(frame)
+        name, work = table.get(op, ('unknown', None))
+        if work is None:
+            return op, name, [pi(FS_PARAM_ERROR)], 'op=%#x' % op
+        if any(not block for block in blocks):      # stock's packet check answers this without running the op
+            return op, name, [pi(FS_PARAM_ERROR)], 'empty block'
+        reply, text = work(blocks)
+        return op, name, reply, text
+    except Exception as e:
+        return op, 'failed', [pi(FS_PARAM_ERROR)], 'op=%#x %s' % (op, type(e).__name__)
+
+
+def serve_files(fd, service):
+    table = service.table()
+    reassembly = Reassembly()
+    while True:
+        packet = os.read(fd, 65536)
+        if len(packet) < 20:
+            log('fs: short packet of %d bytes ignored' % len(packet))
+            continue
+        frame = reassembly.feed(packet)
+        if frame is None:
+            continue
+        if len(frame) < 24:
+            log('fs: short request of %d bytes ignored' % len(frame))
+            continue
+        op, name, reply, text = answer_request(table, frame)
+        for piece in build_packets(frame, op, reply, CCCI_FS_TX):
+            write_all(fd, piece)
+        service.counts[name] = service.counts.get(name, 0) + 1
+        log_op('fs %s %s' % (name, text))
+        if name in ('unknown', 'failed'):
+            log('fs %s %s' % (name, text))
+
+
+def load_properties():
+    values = {}
+    try:
+        with open(PROPERTIES) as f:
+            for line in f:
+                if '=' in line and not line.startswith('#'):
+                    key, value = line.rstrip('\n').split('=', 1)
+                    values[key.strip()] = value
+    except OSError:
+        pass
+    return values
+
+
+def text_field(raw):
+    return raw.split(b'\0', 1)[0].decode('ascii', 'replace')
+
+
+def lk_build_version():
+    """The firmware build LK loaded, from the tag table it leaves in its reserved region. That region is
+    device memory, so it is read one byte at a time; a memcpy could fault on an unaligned access."""
+    with open(LK_REPORT, 'rb') as f:
+        base, size, _, _, tags = struct.unpack_from('<QIiii', f.read(32))
+    if base != LK_TAG_BASE or size > LK_TAG_REGION:
+        raise OSError(errno.EINVAL, 'LK tag table is not where it is expected')
+    fd = os.open('/dev/mem', os.O_RDONLY | os.O_SYNC)
+    try:
+        region = mmap.mmap(fd, LK_TAG_REGION, mmap.MAP_SHARED, mmap.PROT_READ, offset=LK_TAG_BASE)
+    finally:
+        os.close(fd)
+
+    def read(start, count):
+        return bytes(region[i] for i in range(start, start + count))
+    try:
+        cursor = 0
+        for _ in range(tags):
+            head = read(cursor, 76)
+            data_offset, data_size, following = struct.unpack_from('<III', head, 64)
+            if text_field(head[:64]) == 'md1_chk' and data_size >= 168:
+                return text_field(read(data_offset + 104, 64))
+            cursor = following
+    finally:
+        region.close()
+    raise OSError(errno.ENOENT, 'no md1_chk tag')
+
+
+def find_image(device, name):
+    """Stock's walk over the sections of a modem partition. Returns the data's offset and size."""
+    with open(device, 'rb') as f:
+        offset = 0
+        while True:
+            f.seek(offset)
+            head = f.read(0x200)
+            if len(head) != 0x200 or struct.unpack_from('<I', head)[0] != IMAGE_MAGIC:
+                raise OSError(errno.ENOENT, 'no image %s' % name)
+            size = struct.unpack_from('<I', head, 4)[0]
+            if text_field(head[8:0x28]) == name:
+                return offset + 0x200, size
+            header, last, align = struct.unpack_from('<I', head, 0x34)[0], \
+                struct.unpack_from('<I', head, 0x40)[0], struct.unpack_from('<I', head, 0x44)[0]
+            if last:
+                raise OSError(errno.ENOENT, 'no image %s' % name)
+            if align:
+                size = (size + align - 1) & -align
+            offset += (header or 0x200) + size
+
+
+def running_modem_partition(version, slots=('a', 'b'), prefix='/dev/disk/by-partlabel/modem_'):
+    """The slot holding the firmware LK loaded. Tables from another build must never reach this modem,
+    so finding no match or both is an error, not a guess."""
+    needle = version.encode()
+    found = []
+    for slot in slots:
+        with open(prefix + slot, 'rb') as f:
+            if needle in f.read(BUILD_SEARCH_BYTES):
+                found.append(prefix + slot)
+    if len(found) == 2 and same_contents(*found):
+        # Both slots were brought to one firmware (dual boot): the tables are the same bytes either way.
+        return found[0]
+    if len(found) != 1:
+        raise OSError(errno.ENOENT, '%d modem slots hold the running build' % len(found))
+    return found[0]
+
+
+def same_contents(first, second, chunk=4 * 1024 * 1024):
+    """True only when two partitions are byte for byte the same, sizes included."""
+    with open(first, 'rb') as a, open(second, 'rb') as b:
+        while True:
+            x, y = a.read(chunk), b.read(chunk)
+            if x != y:
+                return False
+            if not x:
+                return True
+
+
+def store(shared, words, offset, data):
+    """Into device memory with single byte and aligned word stores. A memcpy could fault here."""
+    end = offset + len(data)
+    i = 0
+    while offset + i < end and (offset + i) & 3:
+        shared[offset + i] = data[i]
+        i += 1
+    count = (end - offset - i) // 4
+    if count:
+        first = (offset + i) // 4
+        for n, value in enumerate(struct.unpack_from('<%dI' % count, data, i)):
+            words[first + n] = value
+        i += count * 4
+    while offset + i < end:
+        shared[offset + i] = data[i]
+        i += 1
+
+
+class RfTables:
+    """The RF tables stay in the modem partition. The modem names the sets for this board, and the AP
+    copies them into a shared region. The request and reply are those of stock's ccci_rpcd."""
+    REQUEST_SIZE = 0xbc
+    LARGEST_SET = 0x10000
+
+    def __init__(self, device, shared, image):
+        self.device = device
+        self.offset, self.size = image
+        self.shared = memoryview(shared)
+        self.words = self.shared[:len(self.shared) & ~3].cast('I')
+        self.sets = 0
+        self.status = -1
+
+    def handle(self, request):
+        reply = bytearray(8)
+        reply[1] = request[1]
+        if request[0] == 1:
+            return self._init(request, reply)
+        if request[0] == 2:
+            return self._copy(request, reply)
+        reply[0] = 0xff
+        return -1, bytes(reply), 'unknown command %d' % request[0]
+
+    def _init(self, request, reply):
+        reply[4] = 3
+        count = request[5]
+        if request[4] != 3 or count >= 16:
+            reply[0], reply[6] = 0xff, 0xff
+            return -1, bytes(reply), 'init refused: version %d, %d sets' % (request[4], count)
+        for i in range(count):
+            start, size = struct.unpack_from('<II', request, 8 + 8 * i)
+            if start + size > self.size:
+                reply[0], reply[6] = 0xfe, 0xff
+                return -1, bytes(reply), 'init refused: set %d outside the image' % i
+        self.sets = count
+        self.status = -1
+        return 0, bytes(reply), 'init: %d sets' % count
+
+    def _copy(self, request, reply):
+        sets = [struct.unpack_from('<III', request, 8 + 12 * i) for i in range(self.sets)]
+        for source, target, length in sets:
+            if length and (length > self.LARGEST_SET or source + length > self.size or
+                           target + length > len(self.shared)):
+                self.status = -1
+                reply[0] = 0xff
+                return -1, bytes(reply), 'copy refused: a set is out of bounds'
+        if self.status == 1:
+            return 0, bytes(reply), 'copy: already done'
+        final = request[4] == 1
+        reply[4] = 0 if final else 0xff
+        copied = 0
+        try:
+            fd = os.open(self.device, os.O_RDONLY)
+            try:
+                for source, target, length in sets:
+                    if length:
+                        store(self.shared, self.words, target, os.pread(fd, length, self.offset + source))
+                        self.status = 1 if final else 0
+                        copied += length
+            finally:
+                os.close(fd)
+        except OSError as e:
+            self.status = -1
+            reply[0] = 0xff
+            return -1, bytes(reply), 'copy failed: ' + e.strerror
+        if self.status == -1:
+            reply[0] = 0xff
+        return 0, bytes(reply), 'copy: %d bytes, final %d' % (copied, final)
+
+
+def rpc_reply(frame, properties, tables):
+    """The modem's questions the kernel passes up. Returns the op, reply blocks and log text."""
+    op, blocks = parse_blocks(frame)
+    if op == 0x400f:
+        name = text_field(blocks[0]) if blocks else ''
+        value = properties.get(name, '').encode()
+        return op, [pi(len(value)), value + b'\0'], 'property query, %s' % ('set' if value else 'unset')
+    if op == 0x4010:                     # stock has no table for this board and always answers 0
+        return op, [pi(0), pu(0)], 'SAR index 0'
+    if op == 0x4014:
+        if tables is None or not blocks or len(blocks[0]) != RfTables.REQUEST_SIZE:
+            return op, [pi(-1), bytes(8)], 'RF tables: no answer possible'
+        result, reply, text = tables.handle(blocks[0])
+        return op, [pi(result), reply], 'RF tables %s -> %d' % (text, result)
+    if op == 0x4015:                     # stock writes this to the para partition; here nothing is written
+        good = len(blocks) == 1 and len(blocks[0]) == 8
+        return op, [pi(0 if good else -1), pi(0 if good else -1)], 'crystal trim save, ignored'
+    return op, [pi(-2)], 'unknown op %#x' % op
+
+
+def serve_rpc(fd, tables):
+    properties = load_properties()
+    reassembly = Reassembly()
+    while True:
+        packet = os.read(fd, 65536)
+        if len(packet) < 20:
+            continue
+        frame = reassembly.feed(packet)
+        if frame is None or len(frame) < 24:
+            continue
+        try:
+            op, reply, text = rpc_reply(frame, properties, tables)
+        except (ValueError, struct.error) as e:
+            op, reply, text = struct.unpack_from('<I', frame, 16)[0], [pi(-2)], 'bad request ' + type(e).__name__
+        for piece in build_packets(frame, op, reply, CCCI_RPC_TX):
+            write_all(fd, piece)
+        log_op('rpc ' + text)
+        if not text.startswith(('property query', 'SAR index')) and 'RF tables copy' not in text and 'RF tables init' not in text:
+            log('rpc ' + text)
+
+
+def prepare_rf_tables(fd):
+    """Refuses to serve tables when it cannot say which firmware runs: the modem then fails visibly."""
+    try:
+        version = lk_build_version()
+        device = running_modem_partition(version)
+        image = find_image(device, 'md1drdi')
+        shared = mmap.mmap(fd, RF_SHARED_SIZE, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE)
+    except OSError as e:
+        log('rf tables unavailable: %s' % (e.strerror or e))
+        return None
+    log('rf tables: firmware %s, %s, image of %d bytes' % (version, os.path.basename(device), image[1]))
+    return RfTables(device, shared, image)
+
+
+def ccb_headers():
+    """One control header per shared-memory user, before the modem starts: it asserts on a zero page size."""
+    fd = os.open('/dev/ccci_ccb_ctrl', os.O_RDWR)
+    try:
+        buf = bytearray(4)
+        fcntl.ioctl(fd, IOC_GET_CCB_CONFIG_LENGTH, buf, True)
+        count = struct.unpack('<I', buf)[0]
+        configs = []
+        for i in range(count):
+            item = bytearray(struct.pack('<IB3xIIII', i, 0, 0, 0, 0, 0))
+            fcntl.ioctl(fd, IOC_GET_CCB_CONFIG, item, True)
+            configs.append(struct.unpack('<IB3xIIII', item))
+        item = bytearray(struct.pack('<IIII', 0, 0, 0, 0))
+        fcntl.ioctl(fd, IOC_CCB_CTRL_INFO, item, True)
+        length = struct.unpack('<IIII', item)[3]
+        for user in range(1, 3):
+            other = bytearray(struct.pack('<IIII', user, 0, 0, 0))
+            fcntl.ioctl(fd, IOC_CCB_CTRL_INFO, other, True)
+        if length < count * 0x40:
+            raise OSError(errno.ENOSPC, 'control region of %d bytes for %d users' % (length, count))
+        region = mmap.mmap(fd, length, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE)
+        for i, (_, _, down_page, up_page, down_size, up_size) in enumerate(configs):
+            header = bytearray(0x40)
+            struct.pack_into('<III', header, 0x14, down_page, down_size, CCB_GUARD)
+            struct.pack_into('<III', header, 0x34, up_page, up_size, CCB_GUARD)
+            region[i * 0x40:(i + 1) * 0x40] = bytes(header)
+        region.close()
+        log('ccb: %d control headers written' % count)
+    finally:
+        os.close(fd)
+
+
+def at_command(fd, command, wait=30):
+    """One fixed command on the AT port. The answer's lines come back to the caller and are not logged here."""
+    os.write(fd, command.encode() + b'\r')
+    end = time.monotonic() + wait
+    buf, lines = b'', []
+    while time.monotonic() < end:
+        ready, _, _ = select.select([fd], [], [], 0.2)
+        if not ready:
+            continue
+        buf += os.read(fd, 4096)
+        while b'\r' in buf or b'\n' in buf:
+            line, buf = buf.replace(b'\n', b'\r').split(b'\r', 1)
+            line = line.strip()
+            if line:
+                lines.append(line)
+            if line == b'OK' or line == b'ERROR' or line.startswith(b'+CME ERROR'):
+                return lines
+    return lines
+
+
+def sim_state(fd):
+    """READY, a PIN request, 'none' with no card in the addressed slot, or 'busy' while the SIM is starting."""
+    for _ in range(20):
+        lines = at_command(fd, 'AT+CPIN?')
+        for line in lines:
+            if line.startswith(b'+CPIN:'):
+                state = line.split(b':', 1)[1].strip().decode('ascii', 'replace')
+                return state if state in ('READY', 'SIM PIN', 'SIM PUK') else 'other'
+            if line == b'+CME ERROR: 10':
+                return 'none'
+        time.sleep(0.5)
+    return 'busy'
+
+
+def sim_slot_mask(fd):
+    """Currently mapped primary SIM slot mask (1 or 2) from AT+ESIMMAP?, or None."""
+    for line in at_command(fd, 'AT+ESIMMAP?'):
+        if line.startswith(b'+ESIMMAP:'):
+            val = line.split(b':', 1)[1].strip()
+            if val in (b'1', b'2'):
+                return int(val)
+    return None
+
+
+def switch_sim_slot(fd, slot_mask):
+    """Switch primary SIM slot mapping. MediaTek MOLY.NR17 rejects AT+ESIMMAP= with +CME ERROR: 100
+    while RF is active (CFUN=1), so drop to flight mode (CFUN=4) first and bring RF back up after."""
+    at_command(fd, 'AT+CFUN=4')
+    time.sleep(1)
+    at_command(fd, 'AT+ESIMMAP=%d' % slot_mask)
+    time.sleep(1)
+    at_command(fd, 'AT+CFUN=1')
+    time.sleep(2)
+
+
+def radio_on():
+    """Radio on, and the card made the primary SIM: plain AT commands address that one slot, and the modem
+    keeps the choice in its NVRAM. Nothing it answers is logged except the state words above."""
+    lock = os.open(AT_LOCK, os.O_RDWR | os.O_CREAT, 0o600)
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    fd = os.open('/dev/ttyC0', os.O_RDWR | os.O_NONBLOCK)
+    try:
+        at_command(fd, 'ATE0')
+        at_command(fd, 'AT+CMEE=1')
+        at_command(fd, 'AT+CFUN=1')
+        state = sim_state(fd)
+        if state == 'none':
+            cur = sim_slot_mask(fd)
+            order = (2, 1) if cur == 1 else (1, 2)
+            for slot_mask in order:
+                if state != 'none':
+                    break
+                if slot_mask == cur:
+                    continue
+                switch_sim_slot(fd, slot_mask)
+                state = sim_state(fd)
+                cur = slot_mask
+        log('radio on, sim %s' % state)
+    finally:
+        os.close(fd)
+        os.close(lock)
+
+
+def run(argv, check=True):
+    return subprocess.run(argv, check=check, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True).stdout
+
+
+def mount_flags(target):
+    with open('/proc/self/mounts') as f:
+        for line in f:
+            fields = line.split()
+            if fields[1] == target:
+                return fields[3].split(',')
+    return None
+
+
+def prepare_store(slot='a'):
+    """Every partition read-only or nothing runs. Refuses instead of ever mounting one writable."""
+    os.makedirs(RO_ROOT, mode=0o700, exist_ok=True)
+    os.chmod(os.path.dirname(RO_ROOT), 0o700)
+    for name in PARTITIONS + ('mcf_ota_' + slot,):
+        device = '/dev/disk/by-partlabel/' + name
+        target = os.path.join(RO_ROOT, name)
+        os.makedirs(target, mode=0o700, exist_ok=True)
+        run(['blockdev', '--setro', device])
+        if run(['blockdev', '--getro', device]).strip() != '1':
+            raise SystemExit('%s stays writable; refusing to run' % name)
+        if mount_flags(target) is None:
+            run(['mount', '-t', 'ext4', '-o', 'ro,noload,nosuid,nodev,noexec', device, target])
+            MOUNTED_HERE.append(target)
+        flags = mount_flags(target)
+        if not flags or 'ro' not in flags:
+            run(['umount', target], check=False)
+            raise SystemExit('%s is not mounted read-only; refusing to run' % name)
+    os.makedirs(OVERLAY, mode=0o700, exist_ok=True)
+    os.chmod(STATE_DIR, 0o700)
+    os.chmod(OVERLAY, 0o700)
+    if os.stat(OVERLAY).st_uid != 0:
+        raise SystemExit('the overlay does not belong to root')
+    return Store(drive_roots(RO_ROOT, slot), OVERLAY)
+
+
+def release_store():
+    """Only what this run mounted: another run may be serving the modem from the same mounts."""
+    for target in MOUNTED_HERE:
+        run(['umount', '-l', target], check=False)
+
+
+def check():
+    """Reports and leaves everything as it found it, so it is safe beside a running modem."""
+    store = prepare_store()
+    for drive in sorted(store.roots):
+        root = store.roots[drive]
+        if root and os.path.isdir(root):
+            print('%s: present, %d entries' % (drive, len(os.listdir(root))))
+        else:
+            print('%s: %s' % (drive, 'overlay only' if root is None else 'absent, overlay only'))
+    release_store()
+
+
+def set_process_name():
+    ctypes.CDLL(None).prctl(15, b'ccci_mdinit', 0, 0, 0)  # the kernel takes a start only from this name
+
+
+def settled():
+    """The guard modem-load set for this start goes away once the modem has run for a while."""
+    try:
+        os.unlink(START_PENDING)
+        os.sync()
+    except FileNotFoundError:
+        pass
+
+
+def monitor_modem(fd, finished):
+    """The kernel reports a modem crash only as messages on this port. Nothing here can restart the modem yet,
+    so a crash ends the run with a failure a service manager can see."""
+    while True:
+        message = os.read(fd, 16)
+        if len(message) < 8:
+            continue
+        code = struct.unpack_from('<I', message, 4)[0]
+        log('modem message %#x' % code)
+        if code in (MD_MSG_RESET_REQUEST, MD_MSG_EXCEPTION):
+            log('the modem failed')
+            finished.append(1)
+            return
+
+
+def main():
+    global VERBOSE
+    if '--check' in sys.argv:
+        check()
+        return
+    VERBOSE = '--verbose' in sys.argv
+    radio = '--radio-on' in sys.argv
+    numbers = [a for a in sys.argv[1:] if a.isdigit()]
+    seconds = int(numbers[0]) if numbers else 0
+    set_process_name()
+    stopping, failed = [], []
+    signal.signal(signal.SIGTERM, lambda *_: stopping.append(1))
+    signal.signal(signal.SIGINT, lambda *_: stopping.append(1))
+    monitor = os.open('/dev/ccci_monitor', os.O_RDWR)
+    files = os.open('/dev/ccci_fs', os.O_RDWR)
+    rpc = os.open('/dev/ccci_rpc', os.O_RDWR)
+    tables = prepare_rf_tables(rpc)
+    store = prepare_store(tables.device[-1] if tables else 'a')
+    service = FileService(store)
+
+    def guard(work, *args):
+        """A service thread only ends when the modem cannot be served, and that must not look healthy."""
+        try:
+            work(*args)
+        except OSError as e:
+            log('%s stopped: %s' % (work.__name__, e.strerror))
+        except Exception as e:
+            log('%s stopped: %s' % (work.__name__, type(e).__name__))
+        failed.append(1)
+
+    def radio_step():
+        try:
+            radio_on()
+        except OSError as e:
+            log('radio on failed: %s' % e.strerror)
+        os.close(os.open(RADIO_DONE, os.O_WRONLY | os.O_CREAT, 0o600))
+
+    threading.Thread(target=guard, args=(serve_files, files, service), daemon=True).start()
+    threading.Thread(target=guard, args=(serve_rpc, rpc, tables), daemon=True).start()
+    threading.Thread(target=guard, args=(monitor_modem, monitor, failed), daemon=True).start()
+    boot = [0] * 16
+    boot[BOOT_DUMP_FLAG] = BOOT_DUMP_INVALID
+    fcntl.ioctl(monitor, IOC_SET_BOOT_DATA, bytearray(struct.pack('<16I', *boot)), True)
+    ccb_headers()
+    fcntl.ioctl(monitor, IOC_DO_START_MD)
+    log('start requested')
+    last = None
+    started = time.monotonic()
+    ready_at = None
+    radio_started = not radio
+    guard_done = False
+    while not stopping and not failed and (not seconds or time.monotonic() - started < seconds):
+        with open('/sys/kernel/ccci/boot') as f:
+            state = f.read().split()[0]
+        if state != last:
+            log('state %s, file requests %d' % (state, sum(service.counts.values())))
+            last = state
+        if state == STATE_READY:
+            ready_at = ready_at or time.monotonic()
+            if not radio_started:
+                radio_started = True
+                threading.Thread(target=radio_step, daemon=True).start()
+            if not guard_done and time.monotonic() - ready_at > SETTLE_SECONDS:
+                guard_done = True
+                settled()
+        time.sleep(0.2 if not guard_done else 2)
+    log('stopping' if not failed else 'stopping after a failure')
+    settled()
+    if failed:
+        # The kernel's exception flow can hold on to the modem for a while before a stop goes through.
+        try:
+            fcntl.ioctl(monitor, IOC_DO_STOP_MD, bytearray(4), True)
+        except OSError as e:
+            log('stop request failed: %s' % e.strerror)
+    release_store()
+    os._exit(1 if failed else 0)
+
+
+if __name__ == '__main__':
+    main()

@@ -1,0 +1,77 @@
+---
+- name: Refuse any other device
+  ansible.builtin.assert:
+    that:
+      - native_expected_serial is match('^TITAN2[0-9A-Za-z]+$')
+      - native_identity_command is string
+- name: Check device identity
+  ansible.builtin.raw: "{{ native_identity_command }}"
+  register: native_docker_identity
+  changed_when: false
+  failed_when: >-
+    native_docker_identity.rc != 0 or
+    'NATIVE_RAM_SSH_IDENTITY_OK' not in native_docker_identity.stdout
+- name: Check the modules on the build host
+  delegate_to: localhost
+  ansible.builtin.stat:
+    path: "{{ native_docker_dir }}/docker-modules-{{ native_expected_release }}.tar.gz"
+    checksum_algorithm: sha256
+  register: native_docker_file
+  failed_when: not native_docker_file.stat.exists or native_docker_file.stat.checksum != native_docker_modules_sha256
+- name: Create the directories
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    mode: '0755'
+  loop:
+    - /var/lib/titan2-native-dev/docker
+    - /etc/docker
+    - /etc/systemd/system/containerd.service.d
+    - /etc/systemd/system/docker.service.d
+    - /etc/systemd/system/docker.socket.d
+    - /etc/systemd/system/titan2-native.target.wants
+- name: Unpack the modules
+  ansible.builtin.unarchive:
+    src: "{{ native_docker_dir }}/docker-modules-{{ native_expected_release }}.tar.gz"
+    dest: /var/lib/titan2-native-dev/docker
+- name: Install the programs
+  ansible.builtin.copy:
+    src: "{{ item }}"
+    dest: /usr/local/sbin/{{ item }}
+    mode: '0755'
+  loop: [t2-docker-prepare, runc, t2-devcg-exec]
+- name: Install the settings and units
+  ansible.builtin.copy:
+    src: "{{ item.src }}"
+    dest: "{{ item.dest }}"
+    mode: '0644'
+  loop:
+    - { src: daemon.json, dest: /etc/docker/daemon.json }
+    - { src: titan2-docker-prepare.service, dest: /etc/systemd/system/titan2-docker-prepare.service }
+    - { src: containerd-t2.conf, dest: /etc/systemd/system/containerd.service.d/t2.conf }
+    - { src: small-boot.conf, dest: /etc/systemd/system/containerd.service.d/small-boot.conf }
+    - { src: docker-small-boot.conf, dest: /etc/systemd/system/docker.service.d/small-boot.conf }
+    - { src: small-boot.conf, dest: /etc/systemd/system/docker.socket.d/small-boot.conf }
+  loop_control:
+    label: "{{ item.dest }}"
+- name: Reload systemd
+  ansible.builtin.raw: systemctl daemon-reload
+  changed_when: true
+- name: See whether the package is there
+  ansible.builtin.raw: test -e /usr/lib/systemd/system/docker.socket
+  register: native_docker_package
+  changed_when: false
+  failed_when: false
+# Docker starts on the first use of its socket, so the modules load only then and a boot never depends on them.
+- name: Start Docker on demand, not at boot
+  when: native_docker_package.rc == 0
+  ansible.builtin.file:
+    src: /usr/lib/systemd/system/docker.socket
+    dest: /etc/systemd/system/titan2-native.target.wants/docker.socket
+    state: link
+- name: Listen on the socket
+  when: native_docker_package.rc == 0
+  ansible.builtin.raw: >-
+    systemctl daemon-reload;
+    systemctl is-active -q docker.service || systemctl start docker.socket
+  changed_when: true

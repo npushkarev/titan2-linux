@@ -1,0 +1,415 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""Read-only hardware and system health summary for Native Linux 7.2 on Unihertz Titan 2.
+
+Never reads or prints IMEI, IMSI, ICCID, EID, phone numbers, SMS contents, credentials,
+or SCP *_raw sensor registers (so running titan2-status never wakes SCP from deep sleep).
+"""
+import argparse
+import glob
+import json
+import os
+import shutil
+import subprocess
+import sys
+
+CORE_SERVICES = (
+    'titan2-native-bringup.service',
+    'titan2-native-lomiri.service',
+    'titan2-native-screen-power.service',
+    'titan2-native-sensors.service',
+    'titan2-native-rtc.service',
+    'titan2-native-rear.service',
+    'titan2-chargerd.service',
+    'titan2-torch.service',
+    'titan2-st21nfc.service',
+    'titan2-thermald.service',
+    'titan2-audio.service',
+    'titan2-modem.service',
+    'titan2-native-connectivity.service',
+    'titan2-native-bluetooth.service',
+    'titan2-native-bluetoothd.service',
+    'titan2-wifi-ssh.service',
+)
+
+
+def _read(path, default=''):
+    try:
+        with open(path, encoding='utf-8') as f:
+            return f.read().strip()
+    except OSError:
+        return default
+
+
+def _read_int(path):
+    txt = _read(path)
+    try:
+        return int(txt)
+    except ValueError:
+        return None
+
+
+def _read_json(path):
+    try:
+        with open(path, encoding='utf-8') as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _run(*argv, timeout=3):
+    try:
+        done = subprocess.run(
+            argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL, timeout=timeout, check=False,
+        )
+        return done.returncode, done.stdout.decode('utf-8', 'replace').strip()
+    except (OSError, subprocess.SubprocessError):
+        return 1, ''
+
+
+def _read_cellular():
+    """Read safe non-identifying cellular status from org.ofono (never reads IMEI/IMSI/ICCID/numbers)."""
+    info = {'sim_present': None, 'status': '', 'operator': '', 'tech': '', 'strength': None, 'data_if': ''}
+    try:
+        import dbus  # pylint: disable=import-outside-toplevel
+        bus = dbus.SystemBus()
+        mgr = dbus.Interface(bus.get_object('org.ofono', '/'), 'org.ofono.Manager')
+        for path, props in mgr.GetModems():
+            ifaces = set(str(i) for i in props.get('Interfaces', []))
+            if 'org.ofono.SimManager' in ifaces:
+                sp = dbus.Interface(bus.get_object('org.ofono', path), 'org.ofono.SimManager').GetProperties()
+                info['sim_present'] = bool(sp.get('Present', False))
+            if 'org.ofono.NetworkRegistration' in ifaces:
+                np = dbus.Interface(bus.get_object('org.ofono', path), 'org.ofono.NetworkRegistration').GetProperties()
+                info['status'] = str(np.get('Status', ''))
+                info['operator'] = str(np.get('Name', ''))
+                info['tech'] = str(np.get('Technology', ''))
+                st = np.get('Strength')
+                if st is not None:
+                    info['strength'] = int(st)
+            break
+    except Exception:
+        pass
+    _, ip_out = _run('ip', '-4', '-br', 'addr', 'show')
+    for line in ip_out.splitlines():
+        parts = line.split()
+        if len(parts) >= 3 and parts[0].startswith('ccmni'):
+            info['data_if'] = parts[0]
+            break
+    return info
+
+
+def _read_first(pattern):
+    for p in sorted(glob.glob(pattern)):
+        val = _read(p)
+        if val != '':
+            return val
+    return ''
+
+
+def _read_input_sleep():
+    """Read-only input hardware sleep states (never writes or wakes sensors)."""
+    def _state(raw):
+        if raw == '1':
+            return 'sleep'
+        if raw == '0':
+            return 'awake'
+        return 'n/a'
+
+    return {
+        'front_touch': _state(_read_first('/sys/bus/i2c/drivers/titan2-touch/*/sleep')),
+        'trackpad': _state(_read_first('/sys/bus/i2c/drivers/titan2-trackpad/*/sleep')),
+        'keyboard': _state(_read_first('/sys/bus/i2c/drivers/titan2-keyboard/*/sleep')),
+        'rear_touch': _state(_read_first('/sys/bus/i2c/drivers/titan2-rear-touch/*/sleep')),
+        'rear_touch_inhibited': os.path.exists('/run/titan2-rear-touch.inhibited'),
+    }
+
+
+def collect_status():
+    uptime_s = None
+    up_raw = _read('/proc/uptime').split()
+    if up_raw:
+        try:
+            uptime_s = int(float(up_raw[0]))
+        except ValueError:
+            pass
+
+    batt = {}
+    for base in sorted(glob.glob('/sys/class/power_supply/*')):
+        if _read(os.path.join(base, 'type')) != 'Battery':
+            continue
+        batt = {
+            'capacity': _read_int(os.path.join(base, 'capacity')),
+            'status': _read(os.path.join(base, 'status')),
+            'voltage_mv': (_read_int(os.path.join(base, 'voltage_now')) or 0) // 1000 or None,
+            'current_ma': None,
+            'temp_c': None,
+            'charge_now_mah': None,
+            'charge_full_mah': None,
+            'charge_design_mah': None,
+            'cycle_count': _read_int(os.path.join(base, 'cycle_count')),
+        }
+        cur = _read_int(os.path.join(base, 'current_now'))
+        if cur is not None:
+            batt['current_ma'] = cur // 1000
+        temp = _read_int(os.path.join(base, 'temp'))
+        if temp is not None:
+            batt['temp_c'] = round(temp / 10.0, 1)
+        for key, fn in (
+            ('charge_now_mah', 'charge_now'),
+            ('charge_full_mah', 'charge_full'),
+            ('charge_design_mah', 'charge_full_design'),
+        ):
+            val = _read_int(os.path.join(base, fn))
+            if val is not None:
+                batt[key] = val // 1000
+        if batt['charge_full_mah'] and batt['charge_design_mah']:
+            batt['health_pct'] = round(100.0 * batt['charge_full_mah'] / batt['charge_design_mah'], 1)
+        break
+
+    charger = _read_json('/run/titan2-charger.json')
+    adc = charger.get('adc') or {}
+    pd = charger.get('pd') or {}
+    typec = charger.get('typec') or {}
+    usb_info = {
+        'present': bool(charger.get('usb_present')),
+        'driver': charger.get('driver', ''),
+        'irq': charger.get('irq'),
+        'port': charger.get('port', ''),
+        'state': charger.get('state', ''),
+        'input_limit_ma': charger.get('input_limit_ma'),
+        'vbus_mv': adc.get('vbus_mv'),
+        'ibus_ma': adc.get('ibus_ma'),
+        'rp_ma': typec.get('rp_ma'),
+        'accessory': typec.get('accessory'),
+        'pd_active': bool(pd.get('active')),
+        'pd_contract': pd.get('contract'),
+    }
+
+    temps = []
+    lvts_mc = _read_int('/sys/devices/platform/titan2-thermal/temp_max_mc')
+    if lvts_mc is not None and 0 < lvts_mc < 150000:
+        temps.append(lvts_mc)
+    for p in glob.glob('/sys/class/thermal/thermal_zone*/temp'):
+        v = _read_int(p)
+        if v is not None and 0 < v < 150000:
+            temps.append(v)
+    max_temp_c = round(max(temps) / 1000.0, 1) if temps else None
+    if max_temp_c is None and adc.get('temp_jc_c') is not None:
+        try:
+            tjc = float(adc['temp_jc_c'])
+            if 0 < tjc < 150:
+                max_temp_c = round(tjc, 1)
+        except (ValueError, TypeError):
+            pass
+    a78_khz = _read_int('/sys/devices/system/cpu/cpufreq/policy4/scaling_cur_freq') or _read_int('/sys/devices/platform/titan2-thermal/a78_cur_khz')
+    a55_khz = _read_int('/sys/devices/system/cpu/cpufreq/policy0/scaling_cur_freq') or _read_int('/sys/devices/platform/titan2-thermal/a55_cur_khz')
+    cpufreq_gov = _read('/sys/devices/system/cpu/cpufreq/policy4/scaling_governor')
+    hwmon_count = len(glob.glob('/sys/class/hwmon/hwmon*'))
+    tz_count = len(glob.glob('/sys/class/thermal/thermal_zone*'))
+    rc_prof, prof = _run('/usr/local/sbin/titan2-power-profile', 'get')
+
+    front = {
+        'panel': _read('/sys/class/backlight/titan2-front/panel'),
+        'brightness': _read_int('/sys/class/backlight/titan2-front/brightness'),
+        'max_brightness': _read_int('/sys/class/backlight/titan2-front/max_brightness'),
+        'autobrightness': _read('/var/lib/titan2-native/autobrightness') == '1',
+        'kbd_led': _read_int('/sys/class/leds/titan2::kbd_backlight/brightness'),
+        'kbd_saved': _read_int('/var/lib/titan2-native/kbd-brightness'),
+        'side_key': _read('/var/lib/titan2-native/side-key', 'torch'),
+    }
+
+    rear = _read_json('/run/titan2-rear-state.json')
+    rear_cfg = _read_json('/etc/titan2-rear.json')
+    rear_summary = {
+        'enabled': rear.get('enabled', rear_cfg.get('enabled', True)),
+        'awake': rear.get('awake', False),
+        'panel': rear.get('panel', _read('/sys/devices/platform/titan2-rear-kms/panel')),
+        'page': rear.get('page', rear_cfg.get('page', 'clock')),
+        'quiet_enabled': rear.get('quiet_enabled', rear_cfg.get('quiet_enabled', False)),
+        'frames': rear.get('frames', ''),
+    }
+
+    iio_names = []
+    for p in sorted(glob.glob('/sys/bus/iio/devices/iio:device*/name')):
+        name = _read(p)
+        if name:
+            iio_names.append(name)
+
+    services = {}
+    for svc in CORE_SERVICES:
+        _, st = _run('systemctl', 'is-active', svc)
+        services[svc] = st or 'unknown'
+    _, failed_out = _run('systemctl', '--failed', '--no-legend', '--plain')
+    failed_units = [line.split()[0] for line in failed_out.splitlines() if line.strip()]
+
+    disk = shutil.disk_usage('/')
+    return {
+        'kernel': os.uname().release,
+        'uptime_s': uptime_s,
+        'tainted': _read_int('/proc/sys/kernel/tainted'),
+        'disk_free_gb': round(disk.free / (1024 ** 3), 1),
+        'disk_total_gb': round(disk.total / (1024 ** 3), 1),
+        'battery': batt,
+        'usb_charger': usb_info,
+        'thermal': {
+            'profile': prof if rc_prof == 0 else '',
+            'max_temp_c': max_temp_c,
+            'a78_mhz': round(a78_khz / 1000) if a78_khz else None,
+            'a55_mhz': round(a55_khz / 1000) if a55_khz else None,
+            'cpufreq_governor': cpufreq_gov or None,
+            'hwmon_count': hwmon_count,
+            'thermal_zone_count': tz_count,
+            'kernel_driver': lvts_mc is not None,
+        },
+        'gpu': {
+            'on': _read('/sys/module/titan2_gpueb/parameters/gpu_on') == 'Y',
+            'idle_power_off': _read('/sys/module/titan2_gpueb/parameters/idle_power_off') == 'Y',
+        },
+        'front': front,
+        'input': _read_input_sleep(),
+        'rear': rear_summary,
+        'sensors': {
+            'scp_status': _read('/sys/devices/platform/titan2-scp-sensors/status'),
+            'iio_devices': iio_names,
+        },
+        'rtc_utc': f"{_read('/sys/class/rtc/rtc0/date')} {_read('/sys/class/rtc/rtc0/time')}".strip(),
+        'connectivity': {
+            'wlan0_up': _read('/sys/class/net/wlan0/operstate') == 'up',
+            'hci0_present': os.path.exists('/sys/class/bluetooth/hci0'),
+            'alsa_card0': _read('/proc/asound/card0/id'),
+            'nfc_kernel': os.path.exists('/dev/st21nfc'),
+            'torch_led': _read_int('/sys/class/leds/titan2:torch/brightness'),
+        },
+        'cellular': _read_cellular(),
+        'services': services,
+        'failed_units': failed_units,
+    }
+
+
+def format_human(data):
+    lines = []
+    up = data.get('uptime_s')
+    up_txt = f'{up // 3600}h {(up % 3600) // 60:02d}m' if up is not None else '?'
+    lines.append(
+        f"System:   {data['kernel']} | up {up_txt} | tainted={data['tainted']} | "
+        f"disk {data['disk_free_gb']}/{data['disk_total_gb']} GiB free"
+    )
+    b = data['battery']
+    if b:
+        parts = [f"{b.get('capacity')}% {b.get('status')}"]
+        if b.get('voltage_mv'):
+            parts.append(f"{b['voltage_mv'] / 1000.0:.2f}V")
+        if b.get('current_ma') is not None:
+            parts.append(f"{b['current_ma']:+d}mA")
+        if b.get('temp_c') is not None:
+            parts.append(f"{b['temp_c']}C")
+        if b.get('charge_full_mah') and b.get('charge_design_mah'):
+            parts.append(f"{b['charge_full_mah']}/{b['charge_design_mah']}mAh ({b.get('health_pct')}%)")
+        if b.get('cycle_count') is not None:
+            parts.append(f"{b['cycle_count']} cyc")
+        lines.append('Battery:  ' + ' | '.join(parts))
+
+    u = data['usb_charger']
+    if u.get('present'):
+        uparts = [u.get('state') or 'USB']
+        if u.get('pd_active') and u.get('pd_contract'):
+            c = u['pd_contract']
+            uparts.append(f"PD {c['voltage_mv'] / 1000.0:.1f}V/{c['current_ma'] / 1000.0:.1f}A")
+        elif u.get('rp_ma'):
+            uparts.append(f"USB-C {u['rp_ma'] / 1000.0:.1f}A")
+        if u.get('vbus_mv') and u.get('ibus_ma') is not None:
+            w = (u['vbus_mv'] * u['ibus_ma']) / 1_000_000.0
+            uparts.append(f"VBUS {u['vbus_mv'] / 1000.0:.2f}V {round(u['ibus_ma'])}mA ({w:.1f}W)")
+        lines.append('USB-C:    ' + ' | '.join(uparts))
+    else:
+        acc = u.get('accessory')
+        lines.append(f"USB-C:    unplugged" + (f" (accessory={acc})" if acc else ''))
+
+    th = data['thermal']
+    g = data['gpu']
+    temp_s = f"{th['max_temp_c']}C" if th['max_temp_c'] is not None else 'N/A'
+    clk_s = ''
+    if th.get('a78_mhz') and th.get('a55_mhz'):
+        gov_s = f" ({th['cpufreq_governor']})" if th.get('cpufreq_governor') else ''
+        clk_s = f" | CPU={th['a78_mhz']}/{th['a55_mhz']}MHz{gov_s}"
+    hw_s = ''
+    if th.get('hwmon_count') or th.get('thermal_zone_count'):
+        hw_s = f" | hwmon={th.get('hwmon_count', 0)} tz={th.get('thermal_zone_count', 0)}"
+    lines.append(
+        f"Compute:  profile={th['profile'] or '?'} | temp={temp_s}{clk_s}{hw_s} | "
+        f"GPU={'active' if g['on'] else 'sleep'} (idle_pm={'on' if g['idle_power_off'] else 'off'})"
+    )
+    f = data['front']
+    lines.append(
+        f"Front:    panel={f['panel'] or '?'} | bright={f['brightness']}/{f['max_brightness']} "
+        f"(auto={'on' if f['autobrightness'] else 'off'}) | kbd={f['kbd_led']} (saved={f['kbd_saved']}) | "
+        f"side_key={f['side_key']}"
+    )
+    inp = data.get('input') or {}
+    if inp:
+        rt = inp.get('rear_touch', 'n/a')
+        if inp.get('rear_touch_inhibited'):
+            rt = f'{rt}(inhibited)'
+        lines.append(
+            f"Input:    front_touch={inp.get('front_touch', 'n/a')} | "
+            f"trackpad={inp.get('trackpad', 'n/a')} | "
+            f"keyboard={inp.get('keyboard', 'n/a')} | "
+            f"rear_touch={rt}"
+        )
+    r = data['rear']
+    lines.append(
+        f"Rear:     panel={r['panel'] or '?'} | page={r['page']} | enabled={r['enabled']} | "
+        f"quiet={r['quiet_enabled']} | frames={r['frames'] or '-'}"
+    )
+    s = data['sensors']
+    lines.append(
+        f"Sensors:  {s['scp_status'] or 'unavailable'} | IIO={len(s['iio_devices'])} "
+        f"({', '.join(s['iio_devices'])})"
+    )
+    c = data['connectivity']
+    nfc_s = '/dev/st21nfc' if c.get('nfc_kernel') else 'userspace'
+    torch_s = f"led({c['torch_led']})" if c.get('torch_led') is not None else 'userspace'
+    lines.append(
+        f"IO/RTC:   RTC={data['rtc_utc'] or 'N/A'} UTC | wlan0={'up' if c['wlan0_up'] else 'down'} | "
+        f"bt={'hci0' if c['hci0_present'] else 'off'} | audio={c['alsa_card0'] or 'none'} | "
+        f"nfc={nfc_s} | torch={torch_s}"
+    )
+    cel = data.get('cellular') or {}
+    if cel.get('sim_present') is not None:
+        cparts = [f"SIM={'ready' if cel['sim_present'] else 'absent'}"]
+        if cel.get('status'):
+            cparts.append(cel['status'])
+        if cel.get('operator'):
+            tech_s = f" {cel['tech']}" if cel.get('tech') else ''
+            sig_s = f" {cel['strength']}%" if cel.get('strength') is not None else ''
+            cparts.append(f"{cel['operator']}{tech_s}{sig_s}")
+        if cel.get('data_if'):
+            cparts.append(f"data={cel['data_if']}")
+        lines.append('Cellular: ' + ' | '.join(cparts))
+    svcs = data['services']
+    active_cnt = sum(1 for v in svcs.values() if v == 'active')
+    bad = [k for k, v in svcs.items() if v != 'active']
+    svc_line = f"Services: {active_cnt}/{len(svcs)} active | failed={len(data['failed_units'])}"
+    if bad:
+        svc_line += f" | non-active: {', '.join(bad)}"
+    lines.append(svc_line)
+    return '\n'.join(lines)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--json', action='store_true', help='emit machine-readable JSON')
+    args = parser.parse_args(argv)
+    data = collect_status()
+    if args.json:
+        print(json.dumps(data, sort_keys=True, indent=2))
+    else:
+        print(format_human(data))
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

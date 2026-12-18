@@ -1,0 +1,4 @@
+---
+# The built modules are not in Git. platform-driver/native-docker/README.md says how to make them.
+native_docker_dir: "{{ lookup('env', 'HOME') }}/.cache/titan2-native/docker"
+native_docker_modules_sha256: 7a248816ca0614b461c6c2d744c01419f8c2992e3371cd02cc67da56d73de52c

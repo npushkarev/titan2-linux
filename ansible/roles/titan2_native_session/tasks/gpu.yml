@@ -1,0 +1,49 @@
+---
+- name: Check the GPU firmware and Mesa on the build host
+  delegate_to: localhost
+  ansible.builtin.stat:
+    path: "{{ native_gpu_dir }}/{{ item.file }}"
+    checksum_algorithm: sha256
+  register: native_gpu_files
+  failed_when: native_gpu_files.stat.exists and native_gpu_files.stat.checksum != item.sha256
+  loop:
+    - { file: mali_csffw-arch11.8.bin, sha256: "{{ native_gpu_firmware_sha256 }}" }
+    - { file: mesa-26.3-titan2.tar.gz, sha256: "{{ native_gpu_mesa_sha256 }}" }
+  loop_control:
+    label: "{{ item.file }}"
+- name: Choose whether to install the GPU files
+  ansible.builtin.set_fact:
+    native_gpu_install: "{{ native_gpu_files.results | map(attribute='stat.exists') | min }}"
+- name: Say that the session stays on the CPU
+  when: not native_gpu_install
+  ansible.builtin.debug:
+    msg: "No GPU firmware or Mesa in {{ native_gpu_dir }}: Lomiri draws with the CPU. See platform-driver/native-gpu/README.md."
+- name: Install the GPU files
+  when: native_gpu_install
+  block:
+    - name: Create the GPU firmware directory
+      ansible.builtin.file:
+        path: /lib/firmware/arm/mali/arch11.8
+        state: directory
+        mode: '0755'
+    - name: Install the GPU firmware
+      ansible.builtin.copy:
+        src: "{{ native_gpu_dir }}/mali_csffw-arch11.8.bin"
+        dest: /lib/firmware/arm/mali/arch11.8/mali_csffw.bin
+        mode: '0644'
+    - name: Read which Mesa is installed
+      ansible.builtin.raw: cat /opt/mesa-26.3/.titan2-sha256 2>/dev/null || true
+      register: native_gpu_mesa_installed
+      changed_when: false
+    - name: Install Mesa
+      when: native_gpu_mesa_installed.stdout | trim != native_gpu_mesa_sha256
+      block:
+        - name: Unpack Mesa into /opt
+          ansible.builtin.unarchive:
+            src: "{{ native_gpu_dir }}/mesa-26.3-titan2.tar.gz"
+            dest: /
+        - name: Record which Mesa is installed
+          ansible.builtin.copy:
+            content: "{{ native_gpu_mesa_sha256 }}\n"
+            dest: /opt/mesa-26.3/.titan2-sha256
+            mode: '0644'

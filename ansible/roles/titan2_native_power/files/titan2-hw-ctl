@@ -1,0 +1,180 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""Bounded root helper for Titan 2 Lomiri hardware controls (invoked via sudoers)."""
+import os
+import subprocess
+import sys
+
+KBD_LED = '/sys/class/leds/titan2::kbd_backlight/brightness'
+KBD_STATE = '/var/lib/titan2-native/kbd-brightness'
+SIDE_KEY_STATE = '/var/lib/titan2-native/side-key'
+VIB_DIR = '/sys/class/leds/vibrator'
+GPU_IDLE = '/sys/module/titan2_gpueb/parameters/idle_power_off'
+RTC_BIN = '/usr/local/sbin/titan2-rtc'
+REAR_BIN = '/usr/local/sbin/titan2-rear-ui'
+TORCH_BIN = '/usr/local/sbin/titan2-torch'
+TYPEC_BIN = '/usr/local/sbin/titan2-typec'
+REAR_PAGES = ('clock', 'power', 'tools', 'pattern')
+SIDE_KEY_ACTIONS = ('torch', 'rear', 'none')
+
+ALSA_HEADPHONE_ON = (
+    ('SPK1 FSAMP DAC_Port Switch', '0'),
+    ('ADDA_DL_CH1 DL0_CH1', '1'),
+    ('ADDA_DL_CH2 DL0_CH2', '1'),
+    ('DAC In Mux', 'Normal Path'),
+    ('HPL Mux', 'Audio Playback'),
+    ('HPR Mux', 'Audio Playback'),
+    ('Headset Volume', '8'),
+    ('Headphone Plugged In', 'On'),
+)
+
+ALSA_SPEAKER_ON = (
+    ('Headphone Plugged In', 'Off'),
+    ('HPL Mux', 'Open'),
+    ('HPR Mux', 'Open'),
+    ('ADDA_DL_CH1 DL0_CH1', '0'),
+    ('ADDA_DL_CH2 DL0_CH2', '0'),
+    ('I2SOUT4_CH1 DL0_CH1', '1'),
+    ('I2SOUT4_CH2 DL0_CH2', '1'),
+    ('I2SOUT4_HD_Mux', 'Low_Jitter'),
+    ('SPK1 FSAMP Scene', 'MUSIC'),
+    ('SPK1 FSAMP DAC_Port Switch', '1'),
+)
+
+
+def write_sysfs(path, value):
+    with open(path, 'w', encoding='utf-8') as stream:
+        stream.write(f'{value}\n')
+
+
+def apply_alsa_controls(controls):
+    if not os.path.exists('/proc/asound/card0/id'):
+        return
+    for name, value in controls:
+        subprocess.run(
+            ['amixer', '-q', '-c0', 'cset', f"name='{name}'", value],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL, check=False,
+        )
+
+
+def write_state_file(path, value):
+    parent = os.path.dirname(path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    tmp = path + '.tmp'
+    with open(tmp, 'w', encoding='utf-8') as stream:
+        stream.write(f'{value}\n')
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, path)
+
+
+def read_side_key_action():
+    try:
+        with open(SIDE_KEY_STATE, encoding='utf-8') as stream:
+            val = stream.read().strip()
+        if val in SIDE_KEY_ACTIONS:
+            return val
+    except OSError:
+        pass
+    return 'torch'
+
+
+def pulse_haptic(ms=45):
+    try:
+        write_sysfs(os.path.join(VIB_DIR, 'duration'), ms)
+        write_sysfs(os.path.join(VIB_DIR, 'activate'), 1)
+    except OSError:
+        pass
+
+
+def main(argv):
+    if not argv:
+        return 2
+    cmd = argv[0]
+    if cmd == 'kbd-backlight' and len(argv) == 2:
+        val = max(0, min(255, int(argv[1])))
+        write_sysfs(KBD_LED, val)
+        write_state_file(KBD_STATE, val)
+        return 0
+    if cmd == 'vibrate' and len(argv) == 2:
+        ms = max(20, min(1000, int(argv[1])))
+        write_sysfs(os.path.join(VIB_DIR, 'duration'), ms)
+        write_sysfs(os.path.join(VIB_DIR, 'activate'), 1)
+        return 0
+    if cmd == 'rtc-sync' and len(argv) == 1:
+        return subprocess.run([RTC_BIN, 'save'], check=False).returncode
+    if cmd == 'gpu-idle' and len(argv) == 2 and argv[1] in ('0', '1'):
+        write_sysfs(GPU_IDLE, 'Y' if argv[1] == '1' else 'N')
+        return 0
+    if cmd == 'headset' and len(argv) == 2 and argv[1] in ('usb', 'audio', 'headset'):
+        mode = 'audio' if argv[1] in ('audio', 'headset') else 'usb'
+        rc = subprocess.run([TYPEC_BIN, 'headset', mode], check=False).returncode
+        if rc == 0:
+            apply_alsa_controls(ALSA_HEADPHONE_ON if mode == 'audio' else ALSA_SPEAKER_ON)
+        return rc
+    if cmd == 'headset-alsa' and len(argv) == 2 and argv[1] in ('usb', 'audio', 'headset'):
+        mode = 'audio' if argv[1] in ('audio', 'headset') else 'usb'
+        apply_alsa_controls(ALSA_HEADPHONE_ON if mode == 'audio' else ALSA_SPEAKER_ON)
+        return 0
+    if cmd == 'side-key' and len(argv) == 2 and argv[1] == 'get':
+        print(read_side_key_action())
+        return 0
+    if cmd == 'side-key' and len(argv) == 3 and argv[1] == 'set' and argv[2] in SIDE_KEY_ACTIONS:
+        write_state_file(SIDE_KEY_STATE, argv[2])
+        return 0
+    if cmd == 'side-key-action' and len(argv) == 2 and argv[1] in ('short', 'long'):
+        action = read_side_key_action()
+        if action == 'none':
+            return 0
+        pulse_haptic(45)
+        if action == 'torch':
+            done = subprocess.run([TORCH_BIN, 'status'], stdin=subprocess.DEVNULL,
+                                  stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                  timeout=3, check=False)
+            want = 'off' if done.returncode == 0 and done.stdout.decode('utf-8', 'replace').strip() == 'on' else 'on'
+            return subprocess.run([TORCH_BIN, want], check=False).returncode
+        if action == 'rear':
+            done = subprocess.run([REAR_BIN, 'ctl', 'status'], stdin=subprocess.DEVNULL,
+                                  stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                  timeout=3, check=False)
+            want = 'wake'
+            if done.returncode == 0:
+                try:
+                    import json as _json  # pylint: disable=import-outside-toplevel
+                    if _json.loads(done.stdout.decode('utf-8', 'replace')).get('awake'):
+                        want = 'sleep'
+                except ValueError:
+                    pass
+            return subprocess.run([REAR_BIN, 'ctl', want], check=False).returncode
+        return 0
+    if cmd == 'rear' and len(argv) == 2 and argv[1] in ('status', 'wake', 'sleep'):
+        return subprocess.run([REAR_BIN, 'ctl', argv[1]], check=False).returncode
+    if cmd == 'rear-quiet' and len(argv) == 2 and argv[1] in ('0', '1'):
+        return subprocess.run([REAR_BIN, 'ctl', 'set', '--quiet', argv[1]], check=False).returncode
+    if cmd == 'autobrightness' and len(argv) == 2 and argv[1] in ('0', '1'):
+        flag = 'true' if argv[1] == '1' else 'false'
+        return subprocess.run(
+            ['busctl', 'call', 'com.canonical.Unity.Screen', '/com/canonical/Unity/Screen',
+             'com.canonical.Unity.Screen', 'userAutobrightnessEnable', 'b', flag],
+            check=False,
+        ).returncode
+    if cmd == 'rear-set' and len(argv) == 5:
+        enabled = '1' if argv[1] == '1' else '0'
+        bright = str(max(20, min(255, int(argv[2]))))
+        timeout = str(max(0, min(300, int(argv[3]))))
+        page = argv[4] if argv[4] in REAR_PAGES else 'clock'
+        return subprocess.run(
+            [REAR_BIN, 'ctl', 'set', '--enabled', enabled, '--brightness', bright,
+             '--timeout', timeout, '--page', page],
+            check=False,
+        ).returncode
+    return 2
+
+
+if __name__ == '__main__':
+    try:
+        sys.exit(main(sys.argv[1:]))
+    except (ValueError, OSError) as exc:
+        print(str(exc), file=sys.stderr)
+        sys.exit(1)

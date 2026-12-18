@@ -1,0 +1,12 @@
+[Unit]
+Description=The modem, with the files and answers it asks of this side
+DefaultDependencies=no
+Conflicts=shutdown.target
+Before=shutdown.target
+After=titan2-native-bringup.service
+
+[Service]
+ExecStartPre=/usr/local/libexec/titan2-native/modem-load
+ExecStart=/usr/local/libexec/titan2-native/titan2-modem-owner --radio-on
+# A second modem start in one boot does not work yet, so a stop stays a stop until the next boot.
+Restart=no

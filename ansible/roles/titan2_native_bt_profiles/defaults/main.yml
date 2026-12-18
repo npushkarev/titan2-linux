@@ -1,0 +1,5 @@
+---
+native_dev_root: /var/lib/titan2-native-dev
+native_kernel_root: "{{ native_dev_root }}/{{ native_expected_release }}"
+native_bt_profiles_dir: "{{ lookup('env', 'HOME') }}/.cache/titan2-native/bt-profiles"
+native_bt_profiles_skip_build: false

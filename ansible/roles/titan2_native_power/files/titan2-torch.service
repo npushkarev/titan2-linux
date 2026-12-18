@@ -1,0 +1,11 @@
+[Unit]
+Description=Titan 2 OCP81375 flashlight LED driver
+After=titan2-native-bringup.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/libexec/titan2-native/titan2-torch-load
+
+[Install]
+WantedBy=titan2-native.target

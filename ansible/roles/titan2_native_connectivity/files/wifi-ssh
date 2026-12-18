@@ -1,0 +1,144 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: GPL-2.0-or-later
+"""A second door for the same SSH service: the cable's sshd, with the same host key, the same
+authorized keys and keys only, listening on the Wi-Fi address. Nothing listens on mobile data.
+Turn it off with: systemctl disable --now titan2-wifi-ssh
+
+Waits event-driven via `ip -4 -o monitor addr` when wlan0 has no global IPv4 address yet,
+avoiding restart loops, forks, and journal churn while Wi-Fi is disconnected."""
+import os
+import re
+import signal
+import subprocess
+import sys
+import time
+
+SOURCE_DIR = '/run/native-fs-ssh-r3'
+TARGET_DIR = '/run/titan2-wifi-ssh'
+SSHD = '/usr/sbin/sshd'
+WLAN_DEV = 'wlan0'
+
+
+def parse_global_ipv4(output, dev=WLAN_DEV):
+    """Return the first global IPv4 address for dev from `ip -4 -o addr show` output."""
+    for line in output.splitlines():
+        parts = line.split()
+        if len(parts) >= 4 and parts[1] == dev and parts[2] == 'inet' and 'scope global' in line:
+            addr = parts[3].split('/', 1)[0]
+            if addr:
+                return addr
+    return None
+
+
+def is_wlan_global_addr_event(line, dev=WLAN_DEV):
+    """Return True when an `ip -4 -o monitor addr` line signals a new global IPv4 on dev."""
+    stripped = line.lstrip()
+    if not stripped or stripped.startswith('Deleted'):
+        return False
+    return f' {dev} ' in f' {stripped} ' and ' inet ' in stripped and ' scope global' in stripped
+
+
+def render_sshd_config(source_text, address, target_dir=TARGET_DIR):
+    """Rewrite the cable sshd_config to listen only on address:2222 without TCP forwarding."""
+    out = []
+    saw_listen = False
+    for line in source_text.splitlines():
+        if re.match(r'^PermitListen ', line):
+            continue
+        if re.match(r'^ListenAddress ', line):
+            line = f'ListenAddress {address}:2222'
+            saw_listen = True
+        elif re.match(r'^PidFile ', line):
+            line = f'PidFile {target_dir}/sshd.pid'
+        elif re.match(r'^AllowTcpForwarding ', line):
+            line = 'AllowTcpForwarding no'
+        out.append(line)
+    if not saw_listen:
+        raise ValueError('source sshd_config has no ListenAddress directive')
+    return '\n'.join(out) + '\n'
+
+
+def current_wlan_ipv4(dev=WLAN_DEV):
+    res = subprocess.run(
+        ['ip', '-4', '-o', 'addr', 'show', 'dev', dev, 'scope', 'global'],
+        capture_output=True, text=True, check=False,
+    )
+    return parse_global_ipv4(res.stdout, dev=dev)
+
+
+def wait_for_cable_config(source_cfg, timeout_s=30.0):
+    deadline = time.monotonic() + timeout_s
+    while not os.path.isfile(source_cfg):
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.5)
+    return True
+
+
+def wait_for_wlan_ipv4(dev=WLAN_DEV):
+    addr = current_wlan_ipv4(dev)
+    if addr:
+        return addr
+
+    print(f'waiting for global IPv4 on {dev}', file=sys.stderr, flush=True)
+    proc = subprocess.Popen(
+        ['ip', '-4', '-o', 'monitor', 'addr'],
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, bufsize=1,
+    )
+
+    def _stop(_signum, _frame):
+        proc.terminate()
+        raise SystemExit(0)
+
+    old_term = signal.signal(signal.SIGTERM, _stop)
+    old_int = signal.signal(signal.SIGINT, _stop)
+    try:
+        # Brief settle so ip monitor binds its netlink socket before the race-closing recheck.
+        time.sleep(0.1)
+        addr = current_wlan_ipv4(dev)
+        if addr:
+            return addr
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            if is_wlan_global_addr_event(line, dev=dev):
+                addr = current_wlan_ipv4(dev)
+                if addr:
+                    return addr
+        return current_wlan_ipv4(dev)
+    finally:
+        signal.signal(signal.SIGTERM, old_term)
+        signal.signal(signal.SIGINT, old_int)
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+
+
+def main():
+    source_cfg = os.path.join(SOURCE_DIR, 'sshd_config')
+    if not wait_for_cable_config(source_cfg):
+        print("the cable's sshd is not set up", file=sys.stderr)
+        return 75
+
+    address = wait_for_wlan_ipv4(WLAN_DEV)
+    if not address:
+        print(f'{WLAN_DEV} has no address yet', file=sys.stderr)
+        return 75
+
+    os.umask(0o077)
+    os.makedirs(TARGET_DIR, mode=0o700, exist_ok=True)
+    target_cfg = os.path.join(TARGET_DIR, 'sshd_config')
+    with open(source_cfg, encoding='utf-8') as f:
+        rendered = render_sshd_config(f.read(), address, target_dir=TARGET_DIR)
+    with open(target_cfg, 'w', encoding='utf-8') as f:
+        f.write(rendered)
+
+    subprocess.run([SSHD, '-t', '-f', target_cfg], check=True)
+    os.execv(SSHD, [SSHD, '-D', '-e', '-f', target_cfg])
+
+
+if __name__ == '__main__':
+    sys.exit(main())

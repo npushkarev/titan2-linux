@@ -1,0 +1,31 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-2.0-only
+# Loads the MT6878 SCP SensorHub IIO module with a boot-hang pending guard.
+set -u
+R=$(uname -r)
+KO="/var/lib/titan2-native-dev/$R/work/titan2-sensors/titan2-scp-sensors-dev.ko"
+STATE=/var/lib/titan2-sensors
+PENDING=$STATE/load-pending
+
+[ -d /sys/module/titan2_scp_sensors_dev ] && exit 0
+[ -f "$KO" ] || { echo "missing $KO" >&2; exit 1; }
+
+mkdir -p -m 0700 "$STATE"
+if [ -e "$PENDING" ]; then
+	echo "last boot did not finish titan2-sensors-load: skipping once" >&2
+	rm -f "$PENDING"
+	sync
+	exit 0
+fi
+: > "$PENDING"
+sync
+
+if ! insmod "$KO" stage=2 keep=1; then
+	rm -f "$PENDING"
+	sync
+	exit 1
+fi
+
+rm -f "$PENDING"
+sync
+exit 0

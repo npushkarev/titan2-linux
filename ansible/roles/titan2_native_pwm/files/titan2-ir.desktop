@@ -1,0 +1,11 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Terminal=false
+Name=ИК-пульт
+Name[en]=IR Remote
+Comment=Универсальный ИК-пульт (ТВ, кондиционеры, свои коды) для Titan 2
+Exec=/usr/local/bin/titan2-ir
+Icon=/usr/share/icons/suru/apps/512/system-settings.png
+X-Lomiri-Touch=true
+X-Lomiri-Single-Instance=true

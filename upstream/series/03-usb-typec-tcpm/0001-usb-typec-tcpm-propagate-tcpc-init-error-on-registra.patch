@@ -1,0 +1,126 @@
+From 7106b9d8206757fb517c1d10ef145be9ac22e456 Mon Sep 17 00:00:00 2001
+From: Nikita Pushkarev <nikita79194106849@gmail.com>
+Date: Fri, 18 Dec 2026 09:56:39 +0300
+Subject: [PATCH] usb: typec: tcpm: propagate tcpc->init() error on
+ registration
+
+tcpm_init() calls port->tcpc->init(port->tcpc) and ignores its return
+value. If TCPC hardware initialization fails during tcpm_register_port(),
+tcpm still resets the port, transitions to PORT_RESET, and returns a
+registered port backed by an uninitialized controller.
+
+Propagate errors from port->tcpc->init() out of tcpm_init():
+- In tcpm_register_port(), tear down the partially registered port
+  without calling tcpm_reset_port() on the failed controller and return
+  ERR_PTR(err).
+- In tcpm_tcpc_reset(), log the initialization failure.
+
+Fixes: f0690a25a140 ("staging: typec: USB Type-C Port Manager (tcpm)")
+Signed-off-by: Nikita Pushkarev <nikita79194106849@gmail.com>
+---
+ drivers/usb/typec/tcpm/tcpm.c | 33 +++++++++++++++++++++++++++------
+ 1 file changed, 27 insertions(+), 6 deletions(-)
+
+diff --git a/drivers/usb/typec/tcpm/tcpm.c b/drivers/usb/typec/tcpm/tcpm.c
+index 89eec20..18114e4 100644
+--- a/drivers/usb/typec/tcpm/tcpm.c
++++ b/drivers/usb/typec/tcpm/tcpm.c
+@@ -7517,11 +7517,14 @@ static int tcpm_spr_avs_activate(struct tcpm_port *port, bool activate)
+ 	return ret;
+ }
+ 
+-static void tcpm_init(struct tcpm_port *port)
++static int tcpm_init(struct tcpm_port *port)
+ {
+ 	enum typec_cc_status cc1, cc2;
++	int ret;
+ 
+-	port->tcpc->init(port->tcpc);
++	ret = port->tcpc->init(port->tcpc);
++	if (ret < 0)
++		return ret;
+ 
+ 	tcpm_reset_port(port);
+ 
+@@ -7562,6 +7565,7 @@ static void tcpm_init(struct tcpm_port *port)
+ 	 * otherwise. So do not try to be fancy and force a clean disconnect.
+ 	 */
+ 	tcpm_set_state(port, PORT_RESET, 0);
++	return 0;
+ }
+ 
+ static int tcpm_port_type_set(struct typec_port *p, enum typec_port_type type)
+@@ -7715,10 +7719,14 @@ static const struct typec_operations tcpm_ops = {
+ 
+ void tcpm_tcpc_reset(struct tcpm_port *port)
+ {
++	int ret;
++
+ 	mutex_lock(&port->lock);
+ 	/* XXX: Maintain PD connection if possible? */
+-	tcpm_init(port);
++	ret = tcpm_init(port);
+ 	mutex_unlock(&port->lock);
++	if (ret < 0)
++		dev_err(port->dev, "TCPC initialization failed after reset: %d\n", ret);
+ }
+ EXPORT_SYMBOL_GPL(tcpm_tcpc_reset);
+ 
+@@ -8501,6 +8509,8 @@ static enum hrtimer_restart send_discover_timer_handler(struct hrtimer *timer)
+ 	return HRTIMER_NORESTART;
+ }
+ 
++static void tcpm_unregister_port_internal(struct tcpm_port *port, bool reset);
++
+ struct tcpm_port *tcpm_register_port(struct device *dev, struct tcpc_dev *tcpc)
+ {
+ 	struct tcpm_port *port;
+@@ -8609,8 +8619,13 @@ struct tcpm_port *tcpm_register_port(struct device *dev, struct tcpc_dev *tcpc)
+ 	port->registered = true;
+ 
+ 	mutex_lock(&port->lock);
+-	tcpm_init(port);
++	err = tcpm_init(port);
+ 	mutex_unlock(&port->lock);
++	if (err < 0) {
++		dev_err(dev, "TCPC initialization failed: %d\n", err);
++		tcpm_unregister_port_internal(port, false);
++		return ERR_PTR(err);
++	}
+ 
+ 	tcpm_log(port, "%s: registered", dev_name(dev));
+ 	return port;
+@@ -8626,7 +8641,7 @@ struct tcpm_port *tcpm_register_port(struct device *dev, struct tcpc_dev *tcpc)
+ }
+ EXPORT_SYMBOL_GPL(tcpm_register_port);
+ 
+-void tcpm_unregister_port(struct tcpm_port *port)
++static void tcpm_unregister_port_internal(struct tcpm_port *port, bool reset)
+ {
+ 	int i;
+ 
+@@ -8638,7 +8653,8 @@ void tcpm_unregister_port(struct tcpm_port *port)
+ 	hrtimer_cancel(&port->vdm_state_machine_timer);
+ 	hrtimer_cancel(&port->state_machine_timer);
+ 
+-	tcpm_reset_port(port);
++	if (reset)
++		tcpm_reset_port(port);
+ 
+ 	tcpm_port_unregister_pd(port);
+ 
+@@ -8648,6 +8664,11 @@ void tcpm_unregister_port(struct tcpm_port *port)
+ 	usb_role_switch_put(port->role_sw);
+ 	tcpm_debugfs_exit(port);
+ }
++
++void tcpm_unregister_port(struct tcpm_port *port)
++{
++	tcpm_unregister_port_internal(port, true);
++}
+ EXPORT_SYMBOL_GPL(tcpm_unregister_port);
+ 
+ MODULE_AUTHOR("Guenter Roeck <groeck@chromium.org>");
+-- 
+2.53.0
+

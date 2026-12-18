@@ -1,0 +1,33 @@
+#!/bin/sh
+# Fixed menu on the USB serial console. There is no shell here and no password: whoever is on
+# the USB cable can read the status, restart the USB network link, reboot, or restart into
+# Fastboot, and nothing else.
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+while :; do
+	printf '\n%s, up %s s. Type: status, net, fastboot or reboot\n> ' "$(uname -r)" "$(cut -d. -f1 /proc/uptime)"
+	IFS= read -r line || exit 0
+	case $(printf %s "$line" | tr -d '\r ') in
+	status)
+		cat /proc/sys/kernel/random/boot_id
+		cat /sys/class/net/usb0/carrier
+		ip -br address show usb0
+		systemctl --no-pager --no-legend --failed
+		dmesg | tail -n 12
+		;;
+	net)
+		# The link going down and up sends the host a fresh ECM notification.
+		ip link set usb0 down
+		sleep 1
+		ip link set usb0 up
+		ip -br address show usb0
+		;;
+	fastboot)
+		sync
+		systemctl --no-block --no-wall --reboot-argument=bootloader reboot
+		;;
+	reboot)
+		sync
+		systemctl --no-block --no-wall reboot
+		;;
+	esac
+done

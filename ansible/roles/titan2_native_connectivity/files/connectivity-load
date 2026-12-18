@@ -1,0 +1,59 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-2.0-only
+# Loads the Wi-Fi and Bluetooth modules once per boot and switches Wi-Fi on, as native-connectivity.yml does by hand.
+# A pending file left by the last boot means it hung or panicked in here: then this boot skips it once, so that SSH,
+# the screen and the modem stay reachable. The modules are never unloaded; conninfra and the drivers after it cannot be.
+set -u
+R=$(uname -r)
+DIR=/var/lib/titan2-native-dev/$R/work/titan2-connectivity
+STATE=/var/lib/titan2-connectivity
+PENDING=$STATE/load-pending
+NVDATA=/run/titan2-modem/ro/nvdata
+MODULES="t2-conn-plat connadp connfem conninfra kpp ecc ecdh_generic bluetooth hci_vhci bt_drv_6878
+	cfg80211 wmt_chrdev_wifi_connac2 wlan_drv_gen4m_6878"
+
+mkdir -p -m 0700 "$STATE"
+if [ -e "$PENDING" ]; then
+	echo "the last boot did not get through connectivity-load: skipping it on this boot"
+	rm -f "$PENDING"
+	exit 0
+fi
+: > "$PENDING"
+sync
+
+give_up() {
+	echo "$1"
+	rm -f "$PENDING"
+	exit 1
+}
+
+echo "titan2-connectivity: boot load begins" > /dev/kmsg
+for m in $MODULES; do
+	[ -d "/sys/module/${m//-/_}" ] && continue
+	params=
+	# A reboot keeps CONN powered. connectivity-stop switches Wi-Fi off at shutdown; after a crash t2-conn-plat
+	# powers down what the last boot left on, protections first, or refuses.
+	[ "$m" = t2-conn-plat ] && params=power_down_left_on=1
+	insmod "$DIR/$m.ko" $params || give_up "insmod $m failed"
+
+done
+
+if [ ! -e /sys/class/net/wlan0 ]; then
+	# The modem's file service mounts nvdata read-only; the record is only ever read from there.
+	i=0
+	while [ $i -lt 450 ] && ! mountpoint -q "$NVDATA"; do sleep 0.2; i=$((i + 1)); done
+	mountpoint -q "$NVDATA" || give_up "no read-only nvdata mount after 90 s"
+	/usr/bin/python3 -I -B /usr/local/libexec/titan2-native/titan2-wifi-nvram "$NVDATA" || give_up "the NVRAM record was not taken"
+	# Bluetooth is already registered, so Wi-Fi's registration starts the pre-calibration, which gen4m waits for.
+	i=0
+	while [ $i -lt 300 ] && ! dmesg | grep -q 'pre_cal_work_handler\] \[pre_cal\]\[ret='; do sleep 0.2; i=$((i + 1)); done
+	echo 1 > /dev/wmtWifi || give_up "Wi-Fi did not switch on"
+	i=0
+	while [ $i -lt 150 ] && [ ! -e /sys/class/net/wlan0 ]; do sleep 0.2; i=$((i + 1)); done
+fi
+[ -e /sys/class/net/wlan0 ] || give_up "no wlan0"
+echo "wlan0 is there"
+# A hang can come a little after the switch: the pending file goes only once the radio has run for a minute.
+systemd-run --quiet --on-active=60 --unit=titan2-connectivity-settled /bin/rm -f "$PENDING" ||
+	rm -f "$PENDING"
+exit 0

@@ -1,0 +1,14 @@
+# The square screen has no natural orientation, and the generic entry makes Lomiri turn itself.
+Titan_2:
+  Names:
+    - Titan_2
+  PrettyName: Unihertz Titan 2
+  DeviceType: phone
+  GridUnit: 24
+  SupportedOrientations:
+    - Portrait
+  PrimaryOrientation: Portrait
+  PortraitOrientation: Portrait
+  InvertedPortraitOrientation: InvertedPortrait
+  LandscapeOrientation: Landscape
+  InvertedLandscapeOrientation: InvertedLandscape

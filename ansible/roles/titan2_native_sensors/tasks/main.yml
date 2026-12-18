@@ -1,0 +1,198 @@
+---
+- name: Refuse any other device
+  ansible.builtin.assert:
+    that:
+      - native_expected_serial is match('^TITAN2[0-9A-Za-z]+$')
+      - native_identity_command is string
+- name: Check device identity
+  ansible.builtin.raw: "{{ native_identity_command }}"
+  register: native_sensors_identity
+  changed_when: false
+  failed_when: >-
+    native_sensors_identity.rc != 0 or
+    'NATIVE_RAM_SSH_IDENTITY_OK' not in native_sensors_identity.stdout
+  no_log: true
+- name: Build titan2-scp-sensors-dev.ko against the R89 SDK
+  delegate_to: localhost
+  when: not (native_sensors_skip_build | bool)
+  ansible.builtin.command:
+    argv:
+      - "{{ native_repo_root }}/ansible/bin/titan2-native-build"
+      - "{{ native_expected_release }}"
+      - titan2-scp-sensors-dev
+      - "{{ native_sensors_dir }}"
+      - "{{ native_repo_root }}/platform-driver/native-sensors/Kbuild"
+      - "{{ native_repo_root }}/platform-driver/native-sensors/titan2-scp-proto.h"
+      - "{{ native_repo_root }}/platform-driver/native-sensors/titan2-scp-proto.c"
+      - "{{ native_repo_root }}/platform-driver/native-sensors/titan2-scp-sensors.c"
+  changed_when: true
+- name: Read active boot target
+  ansible.builtin.raw: >-
+    t=$(tr '\0' '\n' < /proc/1/cmdline | sed -n 's/^--unit=//p');
+    echo "${t:-titan2-native.target}"
+  register: native_sensors_target
+  changed_when: false
+  failed_when: native_sensors_target.stdout | trim is not match('^(native-r[0-9]+|titan2-native)\.target$')
+- name: Create directories on Titan 2
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    state: directory
+    mode: "{{ item.mode }}"
+  loop:
+    - { path: "{{ native_kernel_root }}/work/titan2-sensors", mode: '0700' }
+    - { path: /usr/local/libexec/titan2-native, mode: '0755' }
+    - { path: "/etc/systemd/system/{{ native_sensors_target.stdout | trim }}.wants", mode: '0755' }
+    - { path: /etc/systemd/system/titan2-native.target.wants, mode: '0755' }
+- name: Upload titan2-scp-sensors-dev.ko
+  ansible.builtin.copy:
+    src: "{{ native_sensors_dir }}/titan2-scp-sensors-dev.ko"
+    dest: "{{ native_kernel_root }}/work/titan2-sensors/titan2-scp-sensors-dev.ko"
+    mode: '0644'
+- name: Run staged SCP probe (stage={{ native_sensors_stage }}, keep=0)
+  when: not (native_sensors_keep | bool) or (native_sensors_stage | int) < 2
+  ansible.builtin.raw: |
+    set -u
+    ko={{ native_kernel_root | quote }}/work/titan2-sensors/titan2-scp-sensors-dev.ko
+    echo "titan2-scp: stage {{ native_sensors_stage }} probe begins" > /dev/kmsg
+    insmod "$ko" stage={{ native_sensors_stage | int }} keep=0 || true
+    dmesg | grep 'titan2-scp:' | tail -n 50
+    echo "tainted=$(cat /proc/sys/kernel/tainted)"
+  register: native_sensors_probe
+  changed_when: false
+- name: Show SCP probe output
+  when: not (native_sensors_keep | bool) or (native_sensors_stage | int) < 2
+  ansible.builtin.debug:
+    msg: "{{ native_sensors_probe.stdout_lines }}"
+- name: Install boot service and iio-sensor-proxy for live IIO sensors
+  when: (native_sensors_stage | int) == 2 and (native_sensors_keep | bool)
+  block:
+    - name: Install loader helper
+      ansible.builtin.copy:
+        src: titan2-sensors-load
+        dest: /usr/local/libexec/titan2-native/titan2-sensors-load
+        mode: '0700'
+    - name: Install systemd unit
+      ansible.builtin.copy:
+        src: titan2-native-sensors.service
+        dest: /etc/systemd/system/titan2-native-sensors.service
+        mode: '0644'
+    - name: Link unit into boot targets
+      ansible.builtin.file:
+        src: /etc/systemd/system/titan2-native-sensors.service
+        dest: /etc/systemd/system/{{ item }}.wants/titan2-native-sensors.service
+        state: link
+      loop: "{{ [native_sensors_target.stdout | trim, 'titan2-native.target'] | unique }}"
+    - name: Install iio-sensor-proxy if requested
+      when: native_sensors_install_proxy | bool
+      ansible.builtin.raw: |
+        set -eu
+        if ! dpkg-query -W -f='${Status}' iio-sensor-proxy 2>/dev/null | grep -q 'install ok installed'; then
+          DEBIAN_FRONTEND=noninteractive apt-get update -qq
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends iio-sensor-proxy
+          echo "IIO_PROXY_INSTALLED=1"
+        else
+          echo "IIO_PROXY_INSTALLED=0"
+        fi
+      register: native_sensors_apt
+      changed_when: "'IIO_PROXY_INSTALLED=1' in native_sensors_apt.stdout"
+    - name: Link iio-sensor-proxy into boot targets
+      when: native_sensors_install_proxy | bool
+      ansible.builtin.file:
+        src: /usr/lib/systemd/system/iio-sensor-proxy.service
+        dest: /etc/systemd/system/{{ item }}.wants/iio-sensor-proxy.service
+        state: link
+      loop: "{{ [native_sensors_target.stdout | trim, 'titan2-native.target'] | unique }}"
+    - name: Load sensor driver, restart iio-sensor-proxy, and read live hardware sensors
+      ansible.builtin.raw: |
+        set -eu
+        systemctl daemon-reload
+        if [ -d /sys/module/titan2_scp_sensors_dev ]; then
+          systemctl stop iio-sensor-proxy.service 2>/dev/null || true
+          rmmod titan2_scp_sensors_dev
+        fi
+        systemctl restart titan2-native-sensors.service
+        if systemctl list-unit-files iio-sensor-proxy.service 2>/dev/null | grep -q iio-sensor-proxy; then
+          systemctl restart iio-sensor-proxy.service
+          sleep 1
+        fi
+        echo "=== STATUS ==="
+        cat /sys/devices/platform/titan2-scp-sensors/status
+        echo "=== IIO DEVICES ==="
+        for d in /sys/bus/iio/devices/iio:device*; do
+          [ -d "$d" ] || continue
+          n=$(cat "$d/name" 2>/dev/null || echo unknown)
+          echo -n "$(basename "$d") ($n): "
+          case "$n" in
+            titan2-accel)
+              echo "x=$(cat "$d/in_accel_x_raw") y=$(cat "$d/in_accel_y_raw") z=$(cat "$d/in_accel_z_raw") scale=$(cat "$d/in_accel_scale") hz=$(cat "$d/sampling_frequency")"
+              ;;
+            titan2-gyro)
+              echo "x=$(cat "$d/in_anglvel_x_raw") y=$(cat "$d/in_anglvel_y_raw") z=$(cat "$d/in_anglvel_z_raw") scale=$(cat "$d/in_anglvel_scale") hz=$(cat "$d/sampling_frequency")"
+              ;;
+            titan2-magn)
+              echo "x=$(cat "$d/in_magn_x_raw") y=$(cat "$d/in_magn_y_raw") z=$(cat "$d/in_magn_z_raw") scale=$(cat "$d/in_magn_scale") hz=$(cat "$d/sampling_frequency")"
+              ;;
+            titan2-gravity)
+              echo "x=$(cat "$d/in_gravity_x_raw") y=$(cat "$d/in_gravity_y_raw") z=$(cat "$d/in_gravity_z_raw") scale=$(cat "$d/in_gravity_scale")"
+              ;;
+            titan2-linear-accel)
+              echo "x=$(cat "$d/in_accel_x_raw") y=$(cat "$d/in_accel_y_raw") z=$(cat "$d/in_accel_z_raw") scale=$(cat "$d/in_accel_scale")"
+              ;;
+            titan2-rotvec)
+              echo "q0=$(cat "$d/in_rot0_raw") q1=$(cat "$d/in_rot1_raw") q2=$(cat "$d/in_rot2_raw") q3=$(cat "$d/in_rot3_raw") scale=$(cat "$d/in_rot_scale")"
+              ;;
+            titan2-step-counter)
+              echo "steps=$(cat "$d/in_steps_raw")"
+              ;;
+            titan2-als)
+              echo "lux=$(cat "$d/in_illuminance_raw") scale=$(cat "$d/in_illuminance_scale")"
+              ;;
+            titan2-proximity)
+              echo "raw=$(cat "$d/in_proximity_raw") nearlevel=$(cat "$d/in_proximity_nearlevel")"
+              ;;
+          esac
+        done
+        echo "=== IIO KFIFO STREAM SMOKE (titan2-accel @ 50 Hz) ==="
+        python3 -I - << "PYEOF"
+        import os, select, struct
+        dev = "/sys/bus/iio/devices/iio:device0"
+        with open(f"{dev}/sampling_frequency", "w") as f:
+            f.write("50\n")
+        for ch in ("in_accel_x_en", "in_accel_y_en", "in_accel_z_en", "in_timestamp_en"):
+            with open(f"{dev}/scan_elements/{ch}", "w") as f:
+                f.write("1\n")
+        with open(f"{dev}/buffer/enable", "w") as f:
+            f.write("1\n")
+        frames = []
+        try:
+            fd = os.open("/dev/iio:device0", os.O_RDONLY | os.O_NONBLOCK)
+            try:
+                while len(frames) < 4:
+                    r, _, _ = select.select([fd], [], [], 1.0)
+                    assert r, "IIO kfifo stream timeout"
+                    raw = os.read(fd, 24 * 8)
+                    for off in range(0, len(raw) - (len(raw) % 24), 24):
+                        x, y, z, _pad, ts = struct.unpack_from("<iiiIq", raw, off)
+                        frames.append((x, y, z, ts))
+            finally:
+                os.close(fd)
+        finally:
+            with open(f"{dev}/buffer/enable", "w") as f:
+                f.write("0\n")
+            with open(f"{dev}/sampling_frequency", "w") as f:
+                f.write("20\n")
+        assert len(frames) >= 4 and all(fr[3] > 0 for fr in frames)
+        print(f"KFIFO_STREAM_OK count={len(frames)} sample0={frames[0]} dt_ms={(frames[-1][3]-frames[0][3])/1e6:.1f}")
+        PYEOF
+        echo "=== IIO-SENSOR-PROXY ==="
+        busctl get-property net.hadess.SensorProxy /net/hadess/SensorProxy net.hadess.SensorProxy HasAccelerometer HasAmbientLight HasProximity LightLevel AccelerometerOrientation 2>&1 || true
+        echo "tainted=$(cat /proc/sys/kernel/tainted)"
+      register: native_sensors_live
+      changed_when: true
+      failed_when: >-
+        native_sensors_live.rc != 0 or
+        'ready=1 ' not in native_sensors_live.stdout or
+        'titan2-accel' not in native_sensors_live.stdout
+    - name: Show live sensor readings
+      ansible.builtin.debug:
+        msg: "{{ native_sensors_live.stdout_lines }}"

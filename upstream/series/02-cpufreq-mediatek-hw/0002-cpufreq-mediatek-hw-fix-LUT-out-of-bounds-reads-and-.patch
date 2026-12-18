@@ -1,0 +1,157 @@
+From ecdcdd40f30f379d353702ce764f71466364f6a2 Mon Sep 17 00:00:00 2001
+From: Nikita Pushkarev <nikita79194106849@gmail.com>
+Date: Fri, 18 Dec 2026 09:56:39 +0300
+Subject: [PATCH 2/2] cpufreq: mediatek-hw: fix LUT out-of-bounds reads and
+ validate MMIO span
+
+Harden LUT indexing and MMIO bounds checks in mediatek-cpufreq-hw:
+
+- In mtk_cpufreq_get_cpu_power(), if data->table[0].frequency < *KHz
+  (or nr_opp == 0), the loop breaks at i == 0 and the subsequent i--
+  indexes data->table[-1] and reads REG_EM_POWER_TBL - LUT_ROW_SIZE.
+  Search for the lowest valid entry >= *KHz and return -ERANGE when none
+  matches.
+- In mtk_cpufreq_hw_get(), clamping hardware perf state only against
+  LUT_MAX_ENTRIES - 1 allows reading past data->nr_opp into
+  CPUFREQ_TABLE_END or zeroed entries. Check index < data->nr_opp.
+- Reject zero-frequency LUT entries in mtk_cpu_create_freq_table(),
+  validate performance-domain args count/range, and verify the platform
+  MMIO resource covers every register and LUT offset before mapping.
+
+Fixes: 4855e26bcf4d ("cpufreq: mediatek-hw: Add support for CPUFREQ HW")
+Signed-off-by: Nikita Pushkarev <nikita79194106849@gmail.com>
+---
+ drivers/cpufreq/mediatek-cpufreq-hw.c | 69 +++++++++++++++++++++++----
+ 1 file changed, 61 insertions(+), 8 deletions(-)
+
+diff --git a/drivers/cpufreq/mediatek-cpufreq-hw.c b/drivers/cpufreq/mediatek-cpufreq-hw.c
+index 2f50140..72b5b30 100644
+--- a/drivers/cpufreq/mediatek-cpufreq-hw.c
++++ b/drivers/cpufreq/mediatek-cpufreq-hw.c
+@@ -98,24 +98,37 @@ mtk_cpufreq_get_cpu_power(struct device *cpu_dev, unsigned long *uW,
+ {
+ 	struct mtk_cpufreq_domain *data;
+ 	struct cpufreq_policy *policy;
+-	int i;
++	unsigned int freq = CPUFREQ_ENTRY_INVALID;
++	int i, index = -1;
+ 
+ 	policy = cpufreq_cpu_get_raw(cpu_dev->id);
+ 	if (!policy)
+ 		return -EINVAL;
+ 
+ 	data = policy->driver_data;
++	if (!data || !data->table || data->nr_opp <= 0 ||
++	    (unsigned int)data->nr_opp > LUT_MAX_ENTRIES)
++		return -EINVAL;
+ 
++	/* Find the lowest valid state at or above the requested frequency. */
+ 	for (i = 0; i < data->nr_opp; i++) {
+-		if (data->table[i].frequency < *KHz)
+-			break;
++		unsigned int entry = data->table[i].frequency;
++
++		if (!entry || entry == CPUFREQ_ENTRY_INVALID ||
++		    entry == CPUFREQ_TABLE_END)
++			return -EINVAL;
++		if (entry >= *KHz && entry < freq) {
++			freq = entry;
++			index = i;
++		}
+ 	}
+-	i--;
++	if (index < 0)
++		return -ERANGE;
+ 
+-	*KHz = data->table[i].frequency;
+-	/* Provide micro-Watts value to the Energy Model */
++	/* Provide micro-Watts value to the Energy Model. */
+ 	*uW = readl_relaxed(data->reg_bases[REG_EM_POWER_TBL] +
+-			    i * LUT_ROW_SIZE);
++			    index * LUT_ROW_SIZE);
++	*KHz = freq;
+ 
+ 	return 0;
+ }
+@@ -160,9 +173,15 @@ static unsigned int mtk_cpufreq_hw_get(unsigned int cpu)
+ 		return 0;
+ 
+ 	data = policy->driver_data;
++	if (!data || !data->table || data->nr_opp <= 0 ||
++	    (unsigned int)data->nr_opp > LUT_MAX_ENTRIES)
++		return 0;
+ 
+ 	index = readl_relaxed(data->reg_bases[REG_FREQ_PERF_STATE]);
+-	index = min(index, LUT_MAX_ENTRIES - 1);
++	if (index >= (unsigned int)data->nr_opp || !data->table[index].frequency ||
++	    data->table[index].frequency == CPUFREQ_ENTRY_INVALID ||
++	    data->table[index].frequency == CPUFREQ_TABLE_END)
++		return 0;
+ 
+ 	return data->table[index].frequency;
+ }
+@@ -201,6 +220,8 @@ static int mtk_cpu_create_freq_table(struct platform_device *pdev,
+ 		temp = readl_relaxed(base_table + (i * LUT_ROW_SIZE));
+ 		freq = FIELD_GET(LUT_FREQ, temp) * 1000;
+ 
++		if (!freq)
++			return -EINVAL;
+ 		if (freq == prev_freq)
+ 			break;
+ 
+@@ -217,6 +238,29 @@ static int mtk_cpu_create_freq_table(struct platform_device *pdev,
+ 	return 0;
+ }
+ 
++/* All register accesses, including the two full LUTs, must fit the resource. */
++static int mtk_cpufreq_validate_resource(const struct resource *res,
++					 const struct mtk_cpufreq_variant *variant)
++{
++	resource_size_t size, span;
++	int i;
++
++	if (!res || !variant || res->end < res->start)
++		return -EINVAL;
++	size = resource_size(res);
++	if (size < sizeof(u32))
++		return -EINVAL;
++
++	for (i = REG_FREQ_LUT_TABLE; i < REG_ARRAY_SIZE; i++) {
++		span = (i == REG_FREQ_LUT_TABLE || i == REG_EM_POWER_TBL) ?
++			LUT_MAX_ENTRIES * LUT_ROW_SIZE : sizeof(u32);
++		if (size < span || variant->reg_offsets[i] > size - span)
++			return -EINVAL;
++	}
++
++	return 0;
++}
++
+ static int mtk_cpu_resources_init(struct platform_device *pdev,
+ 				  struct cpufreq_policy *policy,
+ 				  struct mtk_cpufreq_priv *priv)
+@@ -239,6 +283,11 @@ static int mtk_cpu_resources_init(struct platform_device *pdev,
+ 	if (ret < 0)
+ 		return ret;
+ 
++	if (args.args_count != 1 ||
++	    args.args[0] > (unsigned int)(INT_MAX - priv->variant->is_hybrid_dvfs)) {
++		of_node_put(args.np);
++		return -EINVAL;
++	}
+ 	index = args.args[0];
+ 	of_node_put(args.np);
+ 
+@@ -257,6 +306,10 @@ static int mtk_cpu_resources_init(struct platform_device *pdev,
+ 		return -ENODEV;
+ 	}
+ 
++	ret = mtk_cpufreq_validate_resource(res, priv->variant);
++	if (ret)
++		return ret;
++
+ 	if (!request_mem_region(res->start, resource_size(res), res->name)) {
+ 		dev_err(dev, "failed to request resource %pR\n", res);
+ 		return -EBUSY;
+-- 
+2.53.0
+

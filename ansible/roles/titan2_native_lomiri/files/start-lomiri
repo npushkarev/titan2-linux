@@ -1,0 +1,100 @@
+#!/bin/bash
+# Start Lomiri on the Titan 2 screen for this boot. Runtime changes are under /run, on device
+# nodes or in the mount flags of the root file system, so a reboot leaves nothing behind. An explicit
+# Weston trace leaves log files in the session account's state directory. The keyboard and screen
+# modules must be loaded.
+set -u
+session_user=t2-lomiri
+uid=$(id -u "$session_user")
+
+systemctl stop titan2-lomiri-session.service "user@$uid.service" "user-runtime-dir@$uid.service" 2>/dev/null
+for _ in $(seq 1 60); do
+	systemctl -q is-active "user@$uid.service" || break
+	sleep 0.5
+done
+systemctl reset-failed titan2-lomiri-session.service "user@$uid.service" 2>/dev/null
+rm -f /run/systemd/transient/titan2-lomiri-session.service
+# Give what was killed time to let go of the screen. At boot nothing was running.
+killed=
+pkill -x weston-terminal && killed=1
+pkill -x weston && killed=1
+[ -z "$killed" ] || sleep 1
+if [ "${TITAN2_STOP_ONLY:-0}" = 1 ]; then
+	# A diagnostic caller must never mistake a failed stop or a failed systemd query for
+	# a released display. Both inactive and failed units are stopped; query errors are not.
+	session_unit_stopped() {
+		local state
+		state=$(systemctl show -p ActiveState --value -- "$1") || return 1
+		[ "$state" = inactive ] || [ "$state" = failed ]
+	}
+	for _ in $(seq 1 60); do
+		if session_unit_stopped titan2-lomiri-session.service &&
+			session_unit_stopped "user@$uid.service" &&
+			session_unit_stopped "user-runtime-dir@$uid.service" &&
+			! pgrep -x weston >/dev/null && ! pgrep -x weston-terminal >/dev/null; then
+			exit 0
+		fi
+		sleep 0.5
+	done
+	echo 'Lomiri or Weston is still running after the stop request' >&2
+	exit 1
+fi
+
+# The drop-ins on disk confine this account for a headless test and hold back accounts-daemon.
+# CPUAffinity puts the whole session on the A78 cores: an A55 is about five times slower, and a short
+# job like a key press or a D-Bus hop does not load one enough for the scheduler to move it. Everything
+# the session starts inherits this. A long job can still use all cores: taskset -c 0-7 make -j8.
+mkdir -p "/run/systemd/system/user@$uid.service.d" /run/systemd/system/accounts-daemon.service.d
+cat > "/run/systemd/system/user@$uid.service.d/zz-session.conf" <<'C'
+[Service]
+CPUAffinity=4-7
+NoNewPrivileges=no
+RestrictSUIDSGID=no
+PrivateNetwork=no
+RestrictAddressFamilies=
+PrivateDevices=no
+ProtectSystem=no
+ProtectHome=no
+PrivateTmp=no
+MemoryMax=infinity
+CPUQuota=
+TasksMax=infinity
+RuntimeMaxSec=infinity
+C
+printf '[Unit]\nConditionPathExists=\n' > /run/systemd/system/accounts-daemon.service.d/titan2-session.conf
+systemctl daemon-reload
+systemctl start --no-ask-password --job-mode=ignore-dependencies \
+	dbus.socket dbus.service systemd-logind.service accounts-daemon.service \
+	titan2-native-upower.service
+systemctl start --no-ask-password titan2-native-pwm.service
+# Before Lomiri, as its Powerd plugin sends the timeouts only once, when it starts. A restart, as
+# Lomiri assumes that the screen is on when it starts.
+systemctl restart --no-ask-password --job-mode=ignore-dependencies titan2-native-screen-power.service
+
+# The boot mounts the root nosuid. The owner chose sudo with a password in the on-screen terminal.
+mount -o remount,suid /
+
+# Draw with the GPU when bringup got it running, otherwise with the CPU. dm-lomiri-session passes
+# this environment on to every service of the session.
+mesa=/opt/mesa-26.3
+if [ ! -e /etc/titan2-native/no-gpu ] && [ -c /dev/dri/renderD128 ] && [ -e "$mesa/lib/gbm/dri_gbm.so" ]; then
+	render=(-E TITAN2_RENDER=gpu -E "LD_LIBRARY_PATH=$mesa/lib" -E "GBM_BACKENDS_PATH=$mesa/lib/gbm"
+		-E "__EGL_VENDOR_LIBRARY_FILENAMES=$mesa/share/glvnd/egl_vendor.d/50_mesa.json")
+	chown "$uid" /dev/dri/renderD128
+else
+	render=(-E TITAN2_RENDER=software -E LIBGL_ALWAYS_SOFTWARE=true -E GALLIUM_DRIVER=llvmpipe)
+fi
+
+# libseat's noop backend opens devices directly with the session user's rights.
+chown "$uid" /dev/dri/card0 /dev/input/event*
+
+exec systemd-run --no-ask-password --collect --unit=titan2-lomiri-session --service-type=simple \
+	--uid="$uid" --gid="$uid" -p DefaultDependencies=no -p PAMName=login -p CPUAffinity=4-7 \
+	-p "WorkingDirectory=/home/$session_user" \
+	-E "HOME=/home/$session_user" -E "USER=$session_user" -E "LOGNAME=$session_user" \
+	-E "XDG_RUNTIME_DIR=/run/user/$uid" -E XDG_SESSION_TYPE=wayland -E XDG_SESSION_CLASS=user \
+	-E XDG_SESSION_DESKTOP=lomiri -E XDG_CURRENT_DESKTOP=Lomiri -E DESKTOP_SESSION=lomiri \
+	-E "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$uid/bus" \
+	-E "TITAN2_WESTON_TRACE=${TITAN2_WESTON_TRACE:-0}" \
+	"${render[@]}" -E QT_QPA_PLATFORM=wayland \
+	-E PATH=/usr/bin:/bin /usr/local/libexec/titan2-native/lomiri-session

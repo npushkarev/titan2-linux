@@ -1,0 +1,561 @@
+From 3f397c265017103787e11f4fb4414e0cd439929b Mon Sep 17 00:00:00 2001
+From: Nikita Pushkarev <nikita79194106849@gmail.com>
+Date: Fri, 18 Dec 2026 12:37:29 +0300
+Subject: [PATCH 2/2] rtc: mt6685: add MediaTek MT6685 SPMI PMIC RTC driver
+
+Add a mainline Linux RTC driver for the MediaTek MT6685 SPMI companion
+PMIC (clock buffer and RTC) found on MT6878 and contemporary MediaTek
+SoCs.
+
+The driver accesses MT6685 over regmap-spmi, verifies the hardware chip
+ID (0x8530), ungates the RTC clocks if needed, implements calendar time
+and hardware alarm support with BBPU shadow reload/WRTGR synchronization,
+and preserves upper NVMEM metadata bits stored in AL_HOU..AL_YEA/AL_DOW.
+
+Signed-off-by: Nikita Pushkarev <nikita79194106849@gmail.com>
+---
+ MAINTAINERS              |   1 +
+ drivers/rtc/Kconfig      |  12 +
+ drivers/rtc/Makefile     |   1 +
+ drivers/rtc/rtc-mt6685.c | 482 +++++++++++++++++++++++++++++++++++++++
+ 4 files changed, 496 insertions(+)
+ create mode 100644 drivers/rtc/rtc-mt6685.c
+
+diff --git a/MAINTAINERS b/MAINTAINERS
+index 26c874d..dd2c528 100644
+--- a/MAINTAINERS
++++ b/MAINTAINERS
+@@ -3105,6 +3105,7 @@ F:	Documentation/devicetree/bindings/rtc/mediatek,mt6685-rtc.yaml
+ F:	Documentation/devicetree/bindings/rtc/mediatek,mt7622-rtc.yaml
+ F:	drivers/rtc/rtc-mt2712.c
+ F:	drivers/rtc/rtc-mt6397.c
++F:	drivers/rtc/rtc-mt6685.c
+ F:	drivers/rtc/rtc-mt7622.c
+ 
+ ARM/Mediatek SoC support
+diff --git a/drivers/rtc/Kconfig b/drivers/rtc/Kconfig
+index 01def82..76c3e65 100644
+--- a/drivers/rtc/Kconfig
++++ b/drivers/rtc/Kconfig
+@@ -1956,6 +1956,18 @@ config RTC_DRV_MT6397
+ 
+ 	  If you want to use MediaTek(R) RTC interface, select Y or M here.
+ 
++config RTC_DRV_MT6685
++	tristate "MediaTek MT6685 SPMI PMIC RTC"
++	depends on SPMI || COMPILE_TEST
++	select REGMAP_SPMI
++	help
++	  This selects the MediaTek MT6685 SPMI companion PMIC RTC driver,
++	  providing calendar timekeeping and hardware alarm support over the
++	  SPMI bus.
++
++	  To compile this driver as a module, choose M here: the module will
++	  be called rtc-mt6685.
++
+ config RTC_DRV_MT7622
+ 	tristate "MediaTek SoC based RTC"
+ 	depends on ARCH_MEDIATEK || COMPILE_TEST
+diff --git a/drivers/rtc/Makefile b/drivers/rtc/Makefile
+index 0347645..57f69cb 100644
+--- a/drivers/rtc/Makefile
++++ b/drivers/rtc/Makefile
+@@ -115,6 +115,7 @@ obj-$(CONFIG_RTC_DRV_SSD202D)	+= rtc-ssd202d.o
+ obj-$(CONFIG_RTC_DRV_MSM6242)	+= rtc-msm6242.o
+ obj-$(CONFIG_RTC_DRV_MT2712)	+= rtc-mt2712.o
+ obj-$(CONFIG_RTC_DRV_MT6397)	+= rtc-mt6397.o
++obj-$(CONFIG_RTC_DRV_MT6685)	+= rtc-mt6685.o
+ obj-$(CONFIG_RTC_DRV_MT7622)	+= rtc-mt7622.o
+ obj-$(CONFIG_RTC_DRV_MV)	+= rtc-mv.o
+ obj-$(CONFIG_RTC_DRV_MXC)	+= rtc-mxc.o
+diff --git a/drivers/rtc/rtc-mt6685.c b/drivers/rtc/rtc-mt6685.c
+new file mode 100644
+index 0000000..8931cf9
+--- /dev/null
++++ b/drivers/rtc/rtc-mt6685.c
+@@ -0,0 +1,482 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Real-time clock driver for MediaTek MT6685 SPMI companion PMIC.
++ */
++#include <linux/bits.h>
++#include <linux/delay.h>
++#include <linux/err.h>
++#include <linux/interrupt.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/of.h>
++#include <linux/of_irq.h>
++#include <linux/pm.h>
++#include <linux/regmap.h>
++#include <linux/rtc.h>
++#include <linux/spmi.h>
++
++#define MT6685_REG_HWCID_L		0x0008
++#define MT6685_REG_HWCID_H		0x0009
++#define MT6685_HWCID_EXPECTED		0x8530
++
++#define MT6685_REG_SCK_CKPDN_L		0x0514
++#define MT6685_REG_SCK_CKPDN_CLR	0x0516
++#define MT6685_RTC_MCLK_PDN		BIT(4)
++#define MT6685_RTC_32K_PDN		BIT(5)
++#define MT6685_RTC_CLK_BITS		(MT6685_RTC_MCLK_PDN | MT6685_RTC_32K_PDN)
++
++#define MT6685_RTC_BASE			0x0580
++#define MT6685_RTC_BBPU			(MT6685_RTC_BASE + 0x08)
++#define MT6685_RTC_IRQ_STA		(MT6685_RTC_BASE + 0x0a)
++#define MT6685_RTC_IRQ_EN		(MT6685_RTC_BASE + 0x0c)
++#define MT6685_RTC_AL_MASK		(MT6685_RTC_BASE + 0x10)
++#define MT6685_RTC_TC_SEC		(MT6685_RTC_BASE + 0x12)
++#define MT6685_RTC_AL_SEC		(MT6685_RTC_BASE + 0x20)
++#define MT6685_RTC_WRTGR		(MT6685_RTC_BASE + 0x42)
++
++#define MT6685_RTC_BBPU_KEY		0x4300
++#define MT6685_RTC_BBPU_RELOAD		BIT(5)
++#define MT6685_RTC_BBPU_CBUSY		BIT(6)
++
++#define MT6685_RTC_IRQ_STA_AL		BIT(0)
++#define MT6685_RTC_IRQ_EN_AL		BIT(0)
++#define MT6685_RTC_IRQ_EN_ONESHOT	BIT(2)
++#define MT6685_RTC_IRQ_EN_ONESHOT_AL	(MT6685_RTC_IRQ_EN_ONESHOT | MT6685_RTC_IRQ_EN_AL)
++
++#define MT6685_RTC_AL_MASK_DOW		BIT(4)
++
++#define MT6685_RTC_FIELDS		7
++#define MT6685_RTC_YEAR_OFFSET		68	/* HW year 0 -> 1968 */
++#define MT6685_RTC_YEAR_MAX		127
++#define MT6685_RTC_POLL_US		500
++#define MT6685_RTC_TIMEOUT_US		500000
++
++struct mt6685_rtc {
++	struct device *dev;
++	struct regmap *regmap;
++	struct rtc_device *rtc_dev;
++	struct mutex lock; /* serializes shadow reload/WRTGR transactions */
++	int irq;
++};
++
++static const u16 mt6685_alarm_masks[MT6685_RTC_FIELDS] = {
++	0x003f, 0x003f, 0x001f, 0x001f, 0x0007, 0x000f, 0x007f,
++};
++
++static int mt6685_rtc_read16(struct mt6685_rtc *rtc, u16 reg, u16 *val)
++{
++	__le16 raw;
++	int ret;
++
++	ret = regmap_bulk_read(rtc->regmap, reg, &raw, sizeof(raw));
++	if (ret)
++		return ret;
++	*val = le16_to_cpu(raw);
++	return 0;
++}
++
++static int mt6685_rtc_write16(struct mt6685_rtc *rtc, u16 reg, u16 val)
++{
++	__le16 raw = cpu_to_le16(val);
++
++	return regmap_bulk_write(rtc->regmap, reg, &raw, sizeof(raw));
++}
++
++static int mt6685_rtc_ensure_clocks(struct mt6685_rtc *rtc)
++{
++	unsigned int pdn;
++	int ret;
++
++	ret = regmap_read(rtc->regmap, MT6685_REG_SCK_CKPDN_L, &pdn);
++	if (ret)
++		return ret;
++	if (!(pdn & MT6685_RTC_CLK_BITS))
++		return 0;
++	ret = regmap_write(rtc->regmap, MT6685_REG_SCK_CKPDN_CLR,
++			   pdn & MT6685_RTC_CLK_BITS);
++	if (ret)
++		return ret;
++	usleep_range(500, 1000);
++	return 0;
++}
++
++static int mt6685_rtc_wait_cbusy(struct mt6685_rtc *rtc)
++{
++	unsigned int val;
++
++	return regmap_read_poll_timeout(rtc->regmap, MT6685_RTC_BBPU, val,
++					!(val & MT6685_RTC_BBPU_CBUSY),
++					MT6685_RTC_POLL_US,
++					MT6685_RTC_TIMEOUT_US);
++}
++
++static int mt6685_rtc_reload(struct mt6685_rtc *rtc)
++{
++	u16 bbpu;
++	int ret;
++
++	ret = mt6685_rtc_wait_cbusy(rtc);
++	if (ret)
++		return ret;
++	ret = mt6685_rtc_read16(rtc, MT6685_RTC_BBPU, &bbpu);
++	if (ret)
++		return ret;
++	bbpu = (bbpu & 0x00ff) | MT6685_RTC_BBPU_KEY | MT6685_RTC_BBPU_RELOAD;
++	ret = mt6685_rtc_write16(rtc, MT6685_RTC_BBPU, bbpu);
++	if (ret)
++		return ret;
++	return mt6685_rtc_wait_cbusy(rtc);
++}
++
++static int mt6685_rtc_trigger(struct mt6685_rtc *rtc)
++{
++	int ret;
++
++	ret = mt6685_rtc_write16(rtc, MT6685_RTC_WRTGR, 1);
++	if (ret)
++		return ret;
++	return mt6685_rtc_wait_cbusy(rtc);
++}
++
++static int mt6685_rtc_decode_words(const u16 words[MT6685_RTC_FIELDS],
++				   struct rtc_time *tm)
++{
++	int mon = words[5] & 0x000f;
++	int mday = words[3] & 0x001f;
++	int wday = words[4] & 0x0007;
++
++	if (mon < 1 || mon > 12 || mday < 1 || mday > 31)
++		return -EINVAL;
++	tm->tm_sec = words[0] & 0x003f;
++	tm->tm_min = words[1] & 0x003f;
++	tm->tm_hour = words[2] & 0x001f;
++	tm->tm_mday = mday;
++	tm->tm_wday = wday >= 1 && wday <= 7 ? wday - 1 : 0;
++	tm->tm_mon = mon - 1;
++	tm->tm_year = (words[6] & 0x007f) + MT6685_RTC_YEAR_OFFSET;
++	return rtc_valid_tm(tm);
++}
++
++static int mt6685_rtc_encode_words(const struct rtc_time *tm,
++				   u16 words[MT6685_RTC_FIELDS])
++{
++	int hw_year = tm->tm_year - MT6685_RTC_YEAR_OFFSET;
++
++	if (hw_year < 0 || hw_year > MT6685_RTC_YEAR_MAX)
++		return -EINVAL;
++	words[0] = tm->tm_sec & 0x003f;
++	words[1] = tm->tm_min & 0x003f;
++	words[2] = tm->tm_hour & 0x001f;
++	words[3] = tm->tm_mday & 0x001f;
++	words[4] = (tm->tm_wday + 1) & 0x0007;
++	words[5] = (tm->tm_mon + 1) & 0x000f;
++	words[6] = hw_year & 0x007f;
++	return 0;
++}
++
++static int mt6685_rtc_read_time(struct device *dev, struct rtc_time *tm)
++{
++	struct mt6685_rtc *rtc = dev_get_drvdata(dev);
++	u16 words[MT6685_RTC_FIELDS];
++	u16 sec2;
++	int attempt, i, ret;
++
++	mutex_lock(&rtc->lock);
++	ret = mt6685_rtc_ensure_clocks(rtc);
++	if (ret)
++		goto out;
++
++	for (attempt = 0; attempt < 3; attempt++) {
++		ret = mt6685_rtc_reload(rtc);
++		if (ret)
++			goto out;
++		for (i = 0; i < MT6685_RTC_FIELDS; i++) {
++			ret = mt6685_rtc_read16(rtc, MT6685_RTC_TC_SEC + i * 2,
++						&words[i]);
++			if (ret)
++				goto out;
++		}
++		ret = mt6685_rtc_read16(rtc, MT6685_RTC_TC_SEC, &sec2);
++		if (ret)
++			goto out;
++		if ((sec2 & 0x003f) == (words[0] & 0x003f)) {
++			ret = mt6685_rtc_decode_words(words, tm);
++			goto out;
++		}
++	}
++	ret = -EAGAIN;
++out:
++	mutex_unlock(&rtc->lock);
++	return ret;
++}
++
++static int mt6685_rtc_set_time(struct device *dev, struct rtc_time *tm)
++{
++	struct mt6685_rtc *rtc = dev_get_drvdata(dev);
++	u16 words[MT6685_RTC_FIELDS];
++	int i, ret;
++
++	ret = mt6685_rtc_encode_words(tm, words);
++	if (ret)
++		return ret;
++
++	mutex_lock(&rtc->lock);
++	ret = mt6685_rtc_ensure_clocks(rtc);
++	if (ret)
++		goto out;
++	for (i = 0; i < MT6685_RTC_FIELDS; i++) {
++		ret = mt6685_rtc_write16(rtc, MT6685_RTC_TC_SEC + i * 2,
++					 words[i]);
++		if (ret)
++			goto out;
++	}
++	ret = mt6685_rtc_trigger(rtc);
++out:
++	mutex_unlock(&rtc->lock);
++	return ret;
++}
++
++static int mt6685_rtc_read_alarm(struct device *dev, struct rtc_wkalrm *alrm)
++{
++	struct mt6685_rtc *rtc = dev_get_drvdata(dev);
++	u16 words[MT6685_RTC_FIELDS];
++	u16 irq_en, irq_sta;
++	int i, ret;
++
++	mutex_lock(&rtc->lock);
++	ret = mt6685_rtc_ensure_clocks(rtc);
++	if (ret)
++		goto out;
++	ret = mt6685_rtc_reload(rtc);
++	if (ret)
++		goto out;
++	ret = mt6685_rtc_read16(rtc, MT6685_RTC_IRQ_EN, &irq_en);
++	if (ret)
++		goto out;
++	ret = mt6685_rtc_read16(rtc, MT6685_RTC_IRQ_STA, &irq_sta);
++	if (ret)
++		goto out;
++	for (i = 0; i < MT6685_RTC_FIELDS; i++) {
++		ret = mt6685_rtc_read16(rtc, MT6685_RTC_AL_SEC + i * 2,
++					&words[i]);
++		if (ret)
++			goto out;
++	}
++
++	alrm->enabled = !!(irq_en & MT6685_RTC_IRQ_EN_AL);
++	alrm->pending = !!(irq_sta & MT6685_RTC_IRQ_STA_AL);
++
++	if (mt6685_rtc_decode_words(words, &alrm->time)) {
++		memset(&alrm->time, 0, sizeof(alrm->time));
++		alrm->time.tm_mday = 1;
++		alrm->time.tm_year = 70;
++		alrm->enabled = 0;
++	}
++out:
++	mutex_unlock(&rtc->lock);
++	return ret;
++}
++
++static int mt6685_rtc_set_alarm(struct device *dev, struct rtc_wkalrm *alrm)
++{
++	struct mt6685_rtc *rtc = dev_get_drvdata(dev);
++	u16 encoded[MT6685_RTC_FIELDS];
++	u16 cur[MT6685_RTC_FIELDS];
++	int i, ret;
++
++	ret = mt6685_rtc_encode_words(&alrm->time, encoded);
++	if (ret)
++		return ret;
++
++	mutex_lock(&rtc->lock);
++	ret = mt6685_rtc_ensure_clocks(rtc);
++	if (ret)
++		goto out;
++	/* Reload before RMW so upper NVMEM bits in AL_HOU..AL_YEA stay intact. */
++	ret = mt6685_rtc_reload(rtc);
++	if (ret)
++		goto out;
++	for (i = 0; i < MT6685_RTC_FIELDS; i++) {
++		ret = mt6685_rtc_read16(rtc, MT6685_RTC_AL_SEC + i * 2,
++					&cur[i]);
++		if (ret)
++			goto out;
++	}
++	for (i = 0; i < MT6685_RTC_FIELDS; i++) {
++		u16 merged;
++
++		/* Skip AL_DOW: firmware stores gauge/32k metadata in upper bits. */
++		if (i == 4)
++			continue;
++		merged = (cur[i] & ~mt6685_alarm_masks[i]) |
++			 (encoded[i] & mt6685_alarm_masks[i]);
++		ret = mt6685_rtc_write16(rtc, MT6685_RTC_AL_SEC + i * 2,
++					 merged);
++		if (ret)
++			goto out;
++	}
++	ret = mt6685_rtc_write16(rtc, MT6685_RTC_AL_MASK,
++				 MT6685_RTC_AL_MASK_DOW);
++	if (ret)
++		goto out;
++	ret = mt6685_rtc_write16(rtc, MT6685_RTC_IRQ_EN,
++				 alrm->enabled ? MT6685_RTC_IRQ_EN_ONESHOT_AL : 0);
++	if (ret)
++		goto out;
++	ret = mt6685_rtc_trigger(rtc);
++out:
++	mutex_unlock(&rtc->lock);
++	return ret;
++}
++
++static int mt6685_rtc_alarm_irq_enable(struct device *dev, unsigned int enabled)
++{
++	struct mt6685_rtc *rtc = dev_get_drvdata(dev);
++	int ret;
++
++	mutex_lock(&rtc->lock);
++	ret = mt6685_rtc_ensure_clocks(rtc);
++	if (ret)
++		goto out;
++	ret = mt6685_rtc_write16(rtc, MT6685_RTC_IRQ_EN,
++				 enabled ? MT6685_RTC_IRQ_EN_ONESHOT_AL : 0);
++	if (ret)
++		goto out;
++	ret = mt6685_rtc_trigger(rtc);
++out:
++	mutex_unlock(&rtc->lock);
++	return ret;
++}
++
++static irqreturn_t mt6685_rtc_irq_thread(int irq, void *data)
++{
++	struct mt6685_rtc *rtc = data;
++	u16 irq_sta = 0;
++	int ret;
++
++	mutex_lock(&rtc->lock);
++	ret = mt6685_rtc_read16(rtc, MT6685_RTC_IRQ_STA, &irq_sta);
++	if (!ret && (irq_sta & MT6685_RTC_IRQ_STA_AL)) {
++		mt6685_rtc_write16(rtc, MT6685_RTC_IRQ_EN, 0);
++		mt6685_rtc_trigger(rtc);
++		mutex_unlock(&rtc->lock);
++		rtc_update_irq(rtc->rtc_dev, 1, RTC_IRQF | RTC_AF);
++		return IRQ_HANDLED;
++	}
++	mutex_unlock(&rtc->lock);
++	return IRQ_NONE;
++}
++
++static const struct rtc_class_ops mt6685_rtc_ops = {
++	.read_time = mt6685_rtc_read_time,
++	.set_time = mt6685_rtc_set_time,
++	.read_alarm = mt6685_rtc_read_alarm,
++	.set_alarm = mt6685_rtc_set_alarm,
++	.alarm_irq_enable = mt6685_rtc_alarm_irq_enable,
++};
++
++static const struct regmap_config mt6685_rtc_regmap_config = {
++	.reg_bits = 16,
++	.val_bits = 8,
++	.reg_stride = 1,
++	.max_register = 0x05ff,
++	.fast_io = false,
++};
++
++static int mt6685_rtc_suspend(struct device *dev)
++{
++	struct mt6685_rtc *rtc = dev_get_drvdata(dev);
++
++	if (device_may_wakeup(dev) && rtc->irq > 0)
++		enable_irq_wake(rtc->irq);
++	return 0;
++}
++
++static int mt6685_rtc_resume(struct device *dev)
++{
++	struct mt6685_rtc *rtc = dev_get_drvdata(dev);
++
++	if (device_may_wakeup(dev) && rtc->irq > 0)
++		disable_irq_wake(rtc->irq);
++	return 0;
++}
++
++static DEFINE_SIMPLE_DEV_PM_OPS(mt6685_rtc_pm_ops, mt6685_rtc_suspend,
++				mt6685_rtc_resume);
++
++static int mt6685_rtc_probe(struct spmi_device *sdev)
++{
++	struct device *dev = &sdev->dev;
++	struct mt6685_rtc *rtc;
++	u16 hwcid = 0;
++	int ret;
++
++	rtc = devm_kzalloc(dev, sizeof(*rtc), GFP_KERNEL);
++	if (!rtc)
++		return -ENOMEM;
++	rtc->dev = dev;
++	ret = devm_mutex_init(dev, &rtc->lock);
++	if (ret)
++		return ret;
++	dev_set_drvdata(dev, rtc);
++
++	rtc->regmap = devm_regmap_init_spmi_ext(sdev, &mt6685_rtc_regmap_config);
++	if (IS_ERR(rtc->regmap))
++		return dev_err_probe(dev, PTR_ERR(rtc->regmap),
++				     "failed to initialize SPMI regmap\n");
++
++	ret = mt6685_rtc_read16(rtc, MT6685_REG_HWCID_L, &hwcid);
++	if (ret)
++		return dev_err_probe(dev, ret, "failed to read MT6685 HWCID\n");
++	if (hwcid != MT6685_HWCID_EXPECTED)
++		return dev_err_probe(dev, -ENODEV, "unexpected HWCID %#06x\n",
++				     hwcid);
++
++	ret = mt6685_rtc_ensure_clocks(rtc);
++	if (ret)
++		return dev_err_probe(dev, ret, "failed to ungate RTC clocks\n");
++
++	rtc->rtc_dev = devm_rtc_allocate_device(dev);
++	if (IS_ERR(rtc->rtc_dev))
++		return PTR_ERR(rtc->rtc_dev);
++
++	rtc->rtc_dev->ops = &mt6685_rtc_ops;
++	rtc->rtc_dev->range_min = mktime64(1968, 1, 1, 0, 0, 0);
++	rtc->rtc_dev->range_max = mktime64(2095, 12, 31, 23, 59, 59);
++
++	rtc->irq = of_irq_get(dev->of_node, 0);
++	if (rtc->irq > 0) {
++		ret = devm_request_threaded_irq(dev, rtc->irq, NULL,
++						mt6685_rtc_irq_thread,
++						IRQF_ONESHOT, dev_name(dev),
++						rtc);
++		if (ret)
++			return dev_err_probe(dev, ret,
++					     "failed to request RTC IRQ\n");
++		device_init_wakeup(dev, true);
++	} else {
++		clear_bit(RTC_FEATURE_ALARM, rtc->rtc_dev->features);
++	}
++
++	return devm_rtc_register_device(rtc->rtc_dev);
++}
++
++static const struct of_device_id mt6685_rtc_of_match[] = {
++	{ .compatible = "mediatek,mt6685-rtc" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, mt6685_rtc_of_match);
++
++static struct spmi_driver mt6685_rtc_driver = {
++	.probe = mt6685_rtc_probe,
++	.driver = {
++		.name = "mt6685-rtc",
++		.of_match_table = mt6685_rtc_of_match,
++		.pm = pm_sleep_ptr(&mt6685_rtc_pm_ops),
++	},
++};
++module_spmi_driver(mt6685_rtc_driver);
++
++MODULE_AUTHOR("Nikita Pushkarev <nikita79194106849@gmail.com>");
++MODULE_DESCRIPTION("MediaTek MT6685 SPMI PMIC RTC driver");
++MODULE_LICENSE("GPL");
+-- 
+2.53.0
+

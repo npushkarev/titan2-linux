@@ -1,0 +1,43 @@
+From 8515e839bbaf7a4af056a3db761ceed8f87b06cb Mon Sep 17 00:00:00 2001
+From: Nikita Pushkarev <nikita79194106849@gmail.com>
+Date: Fri, 18 Dec 2026 09:56:38 +0300
+Subject: [PATCH 3/4] Input: rmi4 - i2c: propagate runtime resume error and
+ balance regulators
+
+rmi_i2c_runtime_resume() logs a warning when rmi_driver_resume() fails
+but still returns 0, leaving the runtime PM core believing the device
+resumed successfully and keeping the supplies enabled.
+
+Disable the bulk regulators on rmi_driver_resume() failure and return
+the error code to runtime PM, matching rmi_i2c_resume()'s error
+propagation while keeping regulator enable counts balanced.
+
+Fixes: 946c8432aab0 ("Input: synaptics-rmi4 - support regulator supplies")
+Signed-off-by: Nikita Pushkarev <nikita79194106849@gmail.com>
+---
+ drivers/input/rmi4/rmi_i2c.c | 7 +++++--
+ 1 file changed, 5 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/input/rmi4/rmi_i2c.c b/drivers/input/rmi4/rmi_i2c.c
+index d38dc95..6d058a4 100644
+--- a/drivers/input/rmi4/rmi_i2c.c
++++ b/drivers/input/rmi4/rmi_i2c.c
+@@ -365,10 +365,13 @@ static int rmi_i2c_runtime_resume(struct device *dev)
+ 	msleep(rmi_i2c->startup_delay);
+ 
+ 	ret = rmi_driver_resume(rmi_i2c->xport.rmi_dev, false);
+-	if (ret)
++	if (ret) {
+ 		dev_warn(dev, "Failed to resume device: %d\n", ret);
++		regulator_bulk_disable(ARRAY_SIZE(rmi_i2c->supplies),
++				       rmi_i2c->supplies);
++	}
+ 
+-	return 0;
++	return ret;
+ }
+ 
+ static const struct dev_pm_ops rmi_i2c_pm = {
+-- 
+2.53.0
+

@@ -1,0 +1,9 @@
+---
+native_dev_root: /var/lib/titan2-native-dev
+native_kernel_root: "{{ native_dev_root }}/{{ native_expected_release }}"
+native_repo_root: "{{ playbook_dir }}/../.."
+# The built modules and the stock files for the R: drive are not in Git. platform-driver/native-modem/README.md
+# says how to make them.
+native_modem_dir: "{{ lookup('env', 'HOME') }}/.cache/titan2-native/modem"
+native_modem_modules_sha256: e8590087f7b5e65e5c6a46ebe0b137c8486918b6347db03a267ede681c1cc27b
+native_modem_vendor_sha256: 5dd369a95f39bb476863d557615c6cb57bf72e91e0643394f2eb68dd6bc59da5

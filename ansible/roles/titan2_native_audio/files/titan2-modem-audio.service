@@ -1,0 +1,10 @@
+[Unit]
+Description=The sound of a phone call
+Requires=titan2-audio.service
+BindsTo=titan2-modem.service
+After=titan2-audio.service titan2-modem.service titan2-modem-phone.service dbus.service
+
+[Service]
+ExecStart=/usr/local/libexec/titan2-native/titan2-modem-audio
+Restart=on-failure
+RestartSec=5

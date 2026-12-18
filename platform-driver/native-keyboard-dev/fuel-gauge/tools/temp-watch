@@ -1,0 +1,27 @@
+#!/bin/bash
+# Print a warning when the battery is hotter than a limit you choose. Read-only: it only
+# reads /sys/class/power_supply/battery and changes nothing on the phone.
+# Usage: temp-watch LIMIT_C [INTERVAL_S]. INTERVAL_S 0 checks once, with exit status 1 above
+# the limit or when the temperature cannot be read.
+set -u
+limit=${1:?usage: temp-watch LIMIT_C [INTERVAL_S]}
+interval=${2:-30}
+dir=/sys/class/power_supply/battery
+[ "$interval" = 0 ] || echo "$(date +%T) watching the battery, warning above $limit C"
+while true; do
+	status=0
+	if tenths=$(cat "$dir/temp" 2>/dev/null) && [ -n "$tenths" ]; then
+		text=$(awk -v t="$tenths" 'BEGIN { printf "%.1f", t / 10 }')
+		if [ "$tenths" -gt "$((limit * 10))" ]; then
+			echo "$(date +%T) WARNING battery $text C is above $limit C"
+			status=1
+		elif [ "$interval" = 0 ]; then
+			echo "$(date +%T) battery $text C"
+		fi
+	else
+		echo "$(date +%T) WARNING cannot read the battery temperature"
+		status=1
+	fi
+	[ "$interval" = 0 ] && exit "$status"
+	sleep "$interval"
+done
