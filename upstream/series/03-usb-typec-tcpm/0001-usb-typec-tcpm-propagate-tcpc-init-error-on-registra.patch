@@ -1,6 +1,6 @@
-From 7106b9d8206757fb517c1d10ef145be9ac22e456 Mon Sep 17 00:00:00 2001
+From edc167c17975af5b314b0f0470561fa4ad700dcb Mon Sep 17 00:00:00 2001
 From: Nikita Pushkarev <nikita79194106849@gmail.com>
-Date: Fri, 18 Dec 2026 09:56:39 +0300
+Date: Fri, 18 Dec 2026 17:18:57 +0300
 Subject: [PATCH] usb: typec: tcpm: propagate tcpc->init() error on
  registration
 
@@ -22,10 +22,10 @@ Signed-off-by: Nikita Pushkarev <nikita79194106849@gmail.com>
  1 file changed, 27 insertions(+), 6 deletions(-)
 
 diff --git a/drivers/usb/typec/tcpm/tcpm.c b/drivers/usb/typec/tcpm/tcpm.c
-index 89eec20..18114e4 100644
+index bf7fd63..5080afd 100644
 --- a/drivers/usb/typec/tcpm/tcpm.c
 +++ b/drivers/usb/typec/tcpm/tcpm.c
-@@ -7517,11 +7517,14 @@ static int tcpm_spr_avs_activate(struct tcpm_port *port, bool activate)
+@@ -7888,11 +7888,14 @@ swap_unlock:
  	return ret;
  }
  
@@ -42,7 +42,7 @@ index 89eec20..18114e4 100644
  
  	tcpm_reset_port(port);
  
-@@ -7562,6 +7565,7 @@ static void tcpm_init(struct tcpm_port *port)
+@@ -7933,6 +7936,7 @@ static void tcpm_init(struct tcpm_port *port)
  	 * otherwise. So do not try to be fancy and force a clean disconnect.
  	 */
  	tcpm_set_state(port, PORT_RESET, 0);
@@ -50,7 +50,7 @@ index 89eec20..18114e4 100644
  }
  
  static int tcpm_port_type_set(struct typec_port *p, enum typec_port_type type)
-@@ -7715,10 +7719,14 @@ static const struct typec_operations tcpm_ops = {
+@@ -8086,10 +8090,14 @@ static const struct typec_operations tcpm_ops = {
  
  void tcpm_tcpc_reset(struct tcpm_port *port)
  {
@@ -66,7 +66,7 @@ index 89eec20..18114e4 100644
  }
  EXPORT_SYMBOL_GPL(tcpm_tcpc_reset);
  
-@@ -8501,6 +8509,8 @@ static enum hrtimer_restart send_discover_timer_handler(struct hrtimer *timer)
+@@ -8872,6 +8880,8 @@ static enum hrtimer_restart vdm_discovery_timer_handler(struct hrtimer *timer)
  	return HRTIMER_NORESTART;
  }
  
@@ -75,7 +75,7 @@ index 89eec20..18114e4 100644
  struct tcpm_port *tcpm_register_port(struct device *dev, struct tcpc_dev *tcpc)
  {
  	struct tcpm_port *port;
-@@ -8609,8 +8619,13 @@ struct tcpm_port *tcpm_register_port(struct device *dev, struct tcpc_dev *tcpc)
+@@ -8980,8 +8990,13 @@ struct tcpm_port *tcpm_register_port(struct device *dev, struct tcpc_dev *tcpc)
  	port->registered = true;
  
  	mutex_lock(&port->lock);
@@ -90,7 +90,7 @@ index 89eec20..18114e4 100644
  
  	tcpm_log(port, "%s: registered", dev_name(dev));
  	return port;
-@@ -8626,7 +8641,7 @@ struct tcpm_port *tcpm_register_port(struct device *dev, struct tcpc_dev *tcpc)
+@@ -8997,7 +9012,7 @@ out_destroy_wq:
  }
  EXPORT_SYMBOL_GPL(tcpm_register_port);
  
@@ -99,17 +99,17 @@ index 89eec20..18114e4 100644
  {
  	int i;
  
-@@ -8638,7 +8653,8 @@ void tcpm_unregister_port(struct tcpm_port *port)
- 	hrtimer_cancel(&port->vdm_state_machine_timer);
+@@ -9011,7 +9026,8 @@ void tcpm_unregister_port(struct tcpm_port *port)
  	hrtimer_cancel(&port->state_machine_timer);
  
+ 	power_supply_put_system_batteries(port->fixed_batt, port->fixed_batt_cnt);
 -	tcpm_reset_port(port);
 +	if (reset)
 +		tcpm_reset_port(port);
  
  	tcpm_port_unregister_pd(port);
  
-@@ -8648,6 +8664,11 @@ void tcpm_unregister_port(struct tcpm_port *port)
+@@ -9021,6 +9037,11 @@ void tcpm_unregister_port(struct tcpm_port *port)
  	usb_role_switch_put(port->role_sw);
  	tcpm_debugfs_exit(port);
  }

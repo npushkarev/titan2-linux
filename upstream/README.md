@@ -4,7 +4,7 @@ This directory holds **9 self-contained, mainline-ready Linux kernel patch serie
 
 Every patch here has been stripped of Titan 2 board-specific workarounds (hardcoded DT paths, device-serial guards, `new_device` wrappers, and custom sysfs attributes), carries verified mainline `Fixes:` tags on every bugfix patch, and has been verified with:
 
-- `git apply --check` (clean apply, zero fuzz on Linux 7.2; all bugs and new-driver gaps confirmed still open in `torvalds/linux v7.4-rc7` — series `01`, `02`, `06`, and `07` apply verbatim to `v7.4-rc7`, while `03` and `04` apply via `git am -3` after 1-line surrounding context changes)
+- `git apply --check` (clean apply, **zero fuzz across all 9 series / 19 patches directly on live `torvalds/linux` `master`**)
 - `scripts/checkpatch.pl --strict` (**0 errors, 0 warnings, 0 checks** across all 19 patches)
 - `ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- make W=1` (**0 compiler warnings** across all 10 ARM64 `.o` targets, including `CONFIG_PM=n`)
 - Real `dt-doc-validate` + `dt-mk-schema` + `dtc` + `dt-validate` on all four DT schemas (`sh366100`, `cst9217`, `mt6685-rtc`, `ocp81375`) and their compiled example DTBs
@@ -143,10 +143,12 @@ git send-email --dry-run \
 ```sh
 git send-email --dry-run \
   --to="Stephen Boyd <sboyd@kernel.org>" \
+  --to="Abel Vesa <abelvesa@kernel.org>" \
   --to="AngeloGioacchino Del Regno <angelogioacchino.delregno@collabora.com>" \
   --cc="Matthias Brugger <matthias.bgg@gmail.com>" \
   --cc="Hsin-Hsiung Wang <hsin-hsiung.wang@mediatek.com>" \
   --cc="linux-mediatek@lists.infradead.org" \
+  --cc="linux-arm-kernel@lists.infradead.org" \
   --cc="linux-kernel@vger.kernel.org" \
   upstream/series/07-spmi-mtk-pmif-fixes/*.patch
 ```
@@ -173,6 +175,7 @@ git send-email --dry-run \
   --to="Rob Herring <robh@kernel.org>" \
   --to="Krzysztof Kozlowski <krzk+dt@kernel.org>" \
   --to="Conor Dooley <conor+dt@kernel.org>" \
+  --cc="Griffin Kroah-Hartman <griffin@kroah.com>" \
   --cc="linux-leds@vger.kernel.org" \
   --cc="devicetree@vger.kernel.org" \
   --cc="linux-kernel@vger.kernel.org" \

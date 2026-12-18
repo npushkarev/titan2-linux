@@ -1,6 +1,6 @@
-From d3aa65f083f4e90d384b8d630dc2382c90fbb545 Mon Sep 17 00:00:00 2001
+From d8e9e9a7c14bcfa4a839843e911ad8006b67c094 Mon Sep 17 00:00:00 2001
 From: Nikita Pushkarev <nikita79194106849@gmail.com>
-Date: Fri, 18 Dec 2026 15:30:31 +0300
+Date: Fri, 18 Dec 2026 17:18:57 +0300
 Subject: [PATCH 2/2] leds: ocp81375: add Orient Chip OCP81375 I2C torch LED
  driver
 
@@ -25,22 +25,22 @@ Signed-off-by: Nikita Pushkarev <nikita79194106849@gmail.com>
  create mode 100644 drivers/leds/leds-ocp81375.c
 
 diff --git a/MAINTAINERS b/MAINTAINERS
-index 077103b..3f1d6dd 100644
+index bec15f3..fbff2e6 100644
 --- a/MAINTAINERS
 +++ b/MAINTAINERS
-@@ -19688,6 +19688,7 @@ M:	Nikita Pushkarev <nikita79194106849@gmail.com>
+@@ -20493,6 +20493,7 @@ M:	Nikita Pushkarev <nikita79194106849@gmail.com>
  L:	linux-leds@vger.kernel.org
  S:	Maintained
  F:	Documentation/devicetree/bindings/leds/ocs,ocp81375.yaml
 +F:	drivers/leds/leds-ocp81375.c
  
  OCXL (Open Coherent Accelerator Processor Interface OpenCAPI) DRIVER
- M:	Mahesh J Salgaonkar <mahesh@linux.ibm.com>
+ M:	Madhavan Srinivasan <maddy@linux.ibm.com>
 diff --git a/drivers/leds/Kconfig b/drivers/leds/Kconfig
-index f4a0a3c..0081694 100644
+index 7ec2c8d..2790918 100644
 --- a/drivers/leds/Kconfig
 +++ b/drivers/leds/Kconfig
-@@ -816,6 +816,18 @@ config LEDS_LM355x
+@@ -817,6 +817,18 @@ config LEDS_LM355x
  	  This option enables support for LEDs connected to LM3554
  	  and LM3556. It includes Torch, Flash and Indicator functions.
  
@@ -60,10 +60,10 @@ index f4a0a3c..0081694 100644
  	tristate "LED support for the Bachmann OT200"
  	depends on LEDS_CLASS && HAS_IOPORT && (X86_32 || COMPILE_TEST)
 diff --git a/drivers/leds/Makefile b/drivers/leds/Makefile
-index 7db3768..340d6eb 100644
+index 4d4b089..cf95765 100644
 --- a/drivers/leds/Makefile
 +++ b/drivers/leds/Makefile
-@@ -75,6 +75,7 @@ obj-$(CONFIG_LEDS_NET48XX)		+= leds-net48xx.o
+@@ -77,6 +77,7 @@ obj-$(CONFIG_LEDS_NET48XX)		+= leds-net48xx.o
  obj-$(CONFIG_LEDS_NETXBIG)		+= leds-netxbig.o
  obj-$(CONFIG_LEDS_NIC78BX)		+= leds-nic78bx.o
  obj-$(CONFIG_LEDS_NS2)			+= leds-ns2.o
@@ -73,7 +73,7 @@ index 7db3768..340d6eb 100644
  obj-$(CONFIG_LEDS_PCA955X)		+= leds-pca955x.o
 diff --git a/drivers/leds/leds-ocp81375.c b/drivers/leds/leds-ocp81375.c
 new file mode 100644
-index 0000000..89aa75f
+index 0000000..85ac976
 --- /dev/null
 +++ b/drivers/leds/leds-ocp81375.c
 @@ -0,0 +1,301 @@

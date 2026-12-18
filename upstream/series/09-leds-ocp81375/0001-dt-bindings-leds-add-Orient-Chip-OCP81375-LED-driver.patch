@@ -1,6 +1,6 @@
-From a6e98df8f0cabec3d0207b4faef16e1d7e4d110c Mon Sep 17 00:00:00 2001
+From 63dc837f8c481edb241cd6f84978d5314e165c85 Mon Sep 17 00:00:00 2001
 From: Nikita Pushkarev <nikita79194106849@gmail.com>
-Date: Fri, 18 Dec 2026 15:30:31 +0300
+Date: Fri, 18 Dec 2026 17:18:57 +0300
 Subject: [PATCH 1/2] dt-bindings: leds: add Orient Chip OCP81375 LED driver
 
 Add Device Tree binding documentation for the Orient Chip OCP81375
@@ -16,7 +16,7 @@ Signed-off-by: Nikita Pushkarev <nikita79194106849@gmail.com>
 
 diff --git a/Documentation/devicetree/bindings/leds/ocs,ocp81375.yaml b/Documentation/devicetree/bindings/leds/ocs,ocp81375.yaml
 new file mode 100644
-index 0000000..221465c
+index 0000000..bc16de1
 --- /dev/null
 +++ b/Documentation/devicetree/bindings/leds/ocs,ocp81375.yaml
 @@ -0,0 +1,83 @@
@@ -104,10 +104,10 @@ index 0000000..221465c
 +        };
 +    };
 diff --git a/MAINTAINERS b/MAINTAINERS
-index 8014b9f..077103b 100644
+index fc60f27..bec15f3 100644
 --- a/MAINTAINERS
 +++ b/MAINTAINERS
-@@ -19683,6 +19683,12 @@ F:	drivers/mfd/ocelot*
+@@ -20488,6 +20488,12 @@ F:	drivers/mfd/ocelot*
  F:	drivers/net/dsa/ocelot/ocelot_ext.c
  F:	include/linux/mfd/ocelot.h
  
@@ -118,7 +118,7 @@ index 8014b9f..077103b 100644
 +F:	Documentation/devicetree/bindings/leds/ocs,ocp81375.yaml
 +
  OCXL (Open Coherent Accelerator Processor Interface OpenCAPI) DRIVER
- M:	Mahesh J Salgaonkar <mahesh@linux.ibm.com>
+ M:	Madhavan Srinivasan <maddy@linux.ibm.com>
  R:	Andrew Donnellan <andrew+kernel@donnellan.id.au>
 -- 
 2.53.0
